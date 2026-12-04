@@ -1,10 +1,14 @@
 # Garden Sprinkler Controller
 
-Version **1.5.0**
+Version **1.6.0**
 
-Documentation updated **14 November 2026**.
+Documentation updated **4 December 2026**.
 
-Version 1.5.0 adds true saved 24/7 appliance routines, desktop/phone graph
+Version 1.6.0 adds up to 24 stations with Tapo plugs, random appliance routines
+and desktop freeze diagnostics and redraw improvements. Older versions cannot
+read the new settings formats; see the upgrade and backup guidance below.
+
+Version 1.5.0 added true saved 24/7 appliance routines, desktop/phone graph
 dashboards, system-health views, quieter telemetry warnings, and 6-hour,
 24-hour and 7-day histories with five-minute measurements (one minute for
 the off-peak hot-water plug). Garden/appliance
@@ -18,8 +22,8 @@ contain the same current reference material.
 
 A dark-mode CustomTkinter desktop app for seven independently named sprinkler
 zones plus a channel 8 master pump, with an optional second eight-channel
-**Waveshare Modbus POE ETH Relay (B)** or individual **Tapo P110M Wi-Fi plugs**
-for independent channels 9-16.
+**Waveshare Modbus POE ETH Relay (B)** for channels 9-16 or individual
+**Tapo P110M Wi-Fi plugs** for channels 9-16, expandable to 9-24.
 The headless controller runs as a Linux user service, including while logged
 out. The desktop app connects locally to that service; it never owns the relays.
 An optional phone web interface can be reached privately over Tailscale.
@@ -28,10 +32,10 @@ An optional phone web interface can be reached privately over Tailscale.
 
 | Control or status | What it means |
 |---|---|
-| Stations 1-8 | Seven garden zones and the automatic station 8 master pump. Garden hardware faults stop only this group when 16 outputs are configured. |
-| Stations 9-16 | Independent appliance outputs. An ordinary plug fault affects only that station. **Run continuously - 24/7** is a saved mode with no daily OFF/ON cycle. |
+| Stations 1-8 | Seven garden zones and the automatic station 8 master pump. Garden hardware faults stop only this group when appliance outputs are configured. |
+| Stations 9-16 or 9-24 | Independent appliance outputs. An ordinary plug fault affects only that station. **Run continuously - 24/7** is a saved mode with no daily OFF/ON cycle. |
 | Stop Garden (1-8) | Attempts OFF only for the garden group, pump first. Current garden schedule windows are suppressed. |
-| Stop Appliances (9-16) | Attempts OFF only for appliances. Current appliance schedule windows are suppressed. |
+| Stop Appliances | Attempts OFF for all appliance stations, including 17-24 when configured. Current appliance schedule windows are suppressed. |
 | Stop Everything | Attempts OFF for both groups. An unreachable output cannot confirm OFF. |
 | Retry station / RETRY STATION (OFF) | Confirms an ordinary faulted appliance OFF before clearing its fault. It does not restart a missed run. |
 | Rain Pause | Stops/blocks included stations in either group. Saved exemptions remain active. |
@@ -44,7 +48,7 @@ Closing the desktop, signing out or leaving the phone page does not stop equipme
 Service shutdown/restart, restore hold and shared controller failures can still
 affect both groups; they share one computer and controller service.
 
-For stations **9-16**, select **Run continuously - 24/7 (saved routine)** on
+For appliance stations **9-16 or 9-24**, select **Run continuously - 24/7 (saved routine)** on
 the desktop, or **Enable saved 24/7 routine** on the phone. This is a separate
 saved scheduling mode, not a `00:00-23:59` time window. It keeps requesting ON
 across midnight and weekdays without a timer or daily relay cycle. Existing
@@ -56,7 +60,8 @@ select the new mode after updating.
 An enabled 24/7 routine resumes after a normal service restart, subject to Rain
 Pause, restore holds, availability and faults. Start 1 / Group 1 pauses the
 whole 24/7 routine; unpausing it resumes immediately (there is no next start).
-Other group pause buttons are ignored/disabled in this mode. **Stop**, **Stop
+Other group pause buttons are ignored/disabled in this mode. Without a random
+override, **Stop**, **Stop
 Appliances**, **Stop Everything**, and successful ordinary-station retry disable
 the affected saved 24/7 routines. That stopped state is saved and survives a
 restart. To resume, re-enable the desktop routine (or toggle 24/7 off/on), or
@@ -64,9 +69,25 @@ press **Resume 24/7 routine** on the phone. For off-peak hot water, ON remains a
 request, not proof of available supply or heating; it is reconciled when the
 plug becomes reachable.
 
+For an assigned Tapo plug other than off-peak hot water, enable **Random routine**
+on its desktop or phone zone page. Save the phone settings. The default daily
+window is 18:00-04:00, with independently chosen ON and OFF periods of 3-15
+minutes; both the window and duration range are adjustable. Random mode overrides
+the saved timed or 24/7 routine without changing it; disabling random mode
+restores that routine. Manual runs, Rain Pause, fault protection and safety holds
+still apply.
+
+**STOP random window**, the phone's **STOP**, **Stop Appliances** or **Stop
+Everything** suppresses random switching for the current window, including
+across a restart. The next daily window starts with a new random OFF period.
+Without STOP, a service restart also begins a fresh OFF period rather than
+resuming the previous phase. Window end turns a random ON period off; an
+independently started manual run retains its own timer.
+
 Update/restart **both services** and reopen the desktop before using this
-feature. Settings now use format version 10; versions 1-9 still load without
-changing their schedules. Older application versions cannot read version 10.
+feature. Settings use format version 11 for up to 16 zones and version 12 for
+24 zones; older formats still load without changing schedules. Older application
+versions cannot read these newer formats.
 
 ## Setup and launch
 
@@ -107,6 +128,36 @@ systemctl --user restart garden-sprinkler.service
 systemctl --user disable --now garden-sprinkler.service
 ```
 
+### Desktop freeze diagnostics
+
+In Linux System Monitor, the desktop process is named **SprinklerApp**, not
+`python`. Its full command line still identifies `app.py`. The controller and
+phone services keep their existing process names. Reopen the desktop after an
+update to see the new name; do not end either service when closing a frozen desktop.
+
+Desktop buttons skip unchanged status updates and treat their text/background
+as one hover target. Moving within a button no longer repeatedly restores and
+repaints its hover colour. Actual status changes, disabled-state protection and
+normal hover/click feedback remain active.
+Schedule fields also skip unchanged highlighting and enabled-state updates;
+overlap warnings and actual state changes still update immediately.
+
+The desktop arms a native watchdog at startup and renews it once per second
+through the GUI event loop. If that heartbeat stops for 30 seconds, it writes
+all Python thread stacks to `~/.config/garden-sprinkler-controller/desktop-hangs.log`.
+It records one dump per stall and rearms when the interface responds again.
+This also captures Python stacks when the GUI is stuck in native Tk code, but
+does not identify the native C stack. A long blocking operation can also trigger
+a dump; a timeout alone does not establish the cause.
+
+The log survives closing/reopening the desktop. On startup, a log of at least
+1 MiB is moved to `desktop-hangs.log.previous`, replacing the older backup.
+Logs contain code paths and stack locations, not variable values. They stay local.
+The watchdog never restarts the app, stops equipment, or sends hardware commands.
+If the desktop freezes, wait at least 30 seconds before force-closing it so the
+trace can be recorded. Reopen the desktop after updating to enable diagnostics;
+no controller or phone service restart is needed.
+
 Linger starts the user service manager at boot, without requiring a login.
 The enabled service survives logout and restarts after a process failure.
 Failed startup (for example the network/relay still booting) retries every
@@ -137,10 +188,10 @@ are validated and written using atomic replacement. Missing settings start with
 eight disabled routines. Invalid existing settings produce an error and are
 never silently overwritten.
 
-## Optional Tapo P110M plugs on channels 9-16
+## Optional Tapo P110M plugs on channels 9-24
 
 This option keeps the existing Waveshare board on channels 1-8 and uses direct
-local Wi-Fi control for up to eight P110M plugs. No Home Assistant, Zigbee hub,
+local Wi-Fi control for up to sixteen P110M plugs. No Home Assistant, Zigbee hub,
 or Matter controller is required. It uses the community `python-kasa` library,
 not a TP-Link-supported API. P110M AU hardware 1.0 / firmware 1.2.3 is listed in
 the library's [tested devices](https://python-kasa.readthedocs.io/en/latest/SUPPORTED.html#tapo-devices);
@@ -149,7 +200,7 @@ monitoring and local measurement history are integrated; Matter pairing is not.
 
 **Newer TPAP firmware:** The normal dependency does not support every P110M.
 P110M firmware 1.4.4 was authenticated and switched in isolated tests and the
-experimental environment is in use on this installation with three assigned plugs.
+experimental environment is in use on this installation.
 It uses an unmerged experimental `python-kasa` fork, pinned in
 `requirements-tapo-experimental.txt`. This fork is not a stable upstream
 release. The standard `requirements.txt` remains unchanged; do not install
@@ -192,6 +243,25 @@ Unassigned channels cannot run, including from schedules, and are not reported
 as successfully switched OFF. Existing channel names/settings are preserved.
 Tapo mappings and a second Waveshare board cannot use channels 9-16 together.
 
+On this installation as of 4 December 2026, T1, T2, T4 and T5 are assigned to stations 9-12;
+T6, T7 and T8 to stations 13-15; T3 hot water to station 16; and T9 to
+station 17. Stations 18-24 are unassigned. Assignments do not prove that a
+plug is powered, connected, or physically off.
+
+The future Shelly solar-pump feature is not operational: only standalone
+temperature-decision logic exists. It does not read a Shelly or control a pump.
+
+To add stations 17-24 to an existing Tapo installation, update both services and
+the desktop, then stop the controller and run `tapo_plugs.py expand` with the
+same Python environment as the controller (for example
+`.venv-tapo/bin/python tapo_plugs.py expand`). Start the controller and restart
+the phone service; reopen the desktop. Existing assignments, including station
+16's off-peak policy, are preserved. The eight new slots are unassigned and their
+new schedules disabled. Stopping interrupts active runs; startup attempts OFF
+on assigned outputs and enabled schedules may start again. New 24-station
+settings use format 12 and expanded Tapo assignments use format 2; older app
+versions cannot read them. Create a fresh full backup after expansion.
+
 When the plugs arrive:
 
 1. Pair each in the Tapo app on the controller's reachable local Wi-Fi network.
@@ -207,7 +277,10 @@ When the plugs arrive:
    The password prompt is hidden. Discovery reads device information only and
    does not switch plugs. Use `discover --target <LAN-broadcast-address>` if the
    controller has multiple network interfaces. If authentication fails, check
-   any third-party compatibility/local-access setting in the Tapo app.
+   any third-party compatibility/local-access setting in the Tapo app. A failed
+   scan does not prove a plug is absent: another device may fail or the scan may
+   time out. Confirm the plug's identity before assigning it. Use the same
+   Python environment as the controller (currently `.venv-tapo` on this installation).
 3. Reserve each plug's IPv4 address in the router. Discovery shows its IP,
    MAC and Tapo name. Assign one unique IP/MAC to each channel, starting at 9:
 
@@ -219,13 +292,13 @@ When the plugs arrive:
    ```
 
    Replace both example identifiers with the real plug's values; repeat `assign`
-   for any additional channels 10-16 while stopped. Starting the controller attempts **OFF on
+   for any additional channels through 24 while stopped. Starting the controller attempts **OFF on
    every assigned output**; saved active schedules can then start. Make the
    first test with no equipment attached. MAC and P110M model checks precede
    switching, and state readback must match the request. Writes are not retried.
 4. Test each real plug individually before connecting a load. Use only loads
    within its Australian electrical ratings, including motor/inrush limits.
-   Channels 9-16 never activate the sprinkler master pump. Continuous runs on
+   Appliance channels never activate the sprinkler master pump. Continuous runs on
    these independent channels do not need a pump-exclusion flag, but are blocked
    by a saved manual maximum and by Rain Pause unless exempt.
 
@@ -233,20 +306,21 @@ For alternate settings use `tapo_plugs.py --config /path/to/settings.json ...`
 with the same path as the service. Assignments are stored in the separate
 `settings.json.tapo.json`; account credentials are stored in
 `settings.json.tapo-credentials.json`, owned by the current user with no
-group/world access (normally mode `0600`). Both are gitignored. Full-system
-backups include them only inside the password-encrypted archive; ordinary
-status and phone responses never expose these credentials. Protect the archive
-and keep its password separately. `prepare` preserves existing assignments.
+group/world access (normally mode `0600`). Both are gitignored. The built-in
+full-system backup includes credentials in its encrypted archive; a manually
+created full application archive may be unencrypted and must be kept private.
+Ordinary status and phone responses never expose these credentials. Protect
+encrypted archives and keep their passwords separately. `prepare` preserves existing assignments.
 Changing credentials requires a controller restart.
 
 Stop the service with the old plug still reachable before reassigning or using
 `tapo_plugs.py unassign 9`. Removing an assignment cannot turn off a disconnected
 plug. Runtime does not rediscover changed IPs automatically; use DHCP reservations.
-After expansion, export a new 16-channel backup: old eight-channel backups do
-not match the expanded channel count. Existing eight-channel timetable profiles
+After expansion, export a new backup: older backups contain only their original
+channel count and assignments. Existing eight-channel timetable profiles
 remain usable in the channels 1-8 group.
 
-**Failure and status limits:** Stations 1-8 and 9-16 have independent hardware
+**Failure and status limits:** Stations 1-8 and appliance stations have independent hardware
 fault handling. A plug switching/status-read failure faults only its station;
 garden watering and other working appliances remain enabled. An unreachable
 plug at startup does not prevent garden operation. OFF cannot
@@ -423,13 +497,13 @@ time. Labels are staggered into extra rows when necessary to avoid overlap,
 and include the date on the seven-day view. Crowded charts may require
 vertical scrolling. These labels use the recorded interval boundaries, not
 continuous measurements, and do not diagnose the cause of missing readings.
-Immediately below the voltage band, a scrollable list shows the first missing
-or 0 V interval and the next observed voltage, newest first. Consecutive
-missing and 0 V periods are grouped; an interval already present at the start
-of the selected range is marked as such, and a return outside the range is not
-invented. These are sample times, not exact switching times: a missing reading
-can also be a communication failure. The list includes short gaps, which may
-not be actual supply interruptions. Older five-minute readings are less precise.
+Immediately below the voltage band, a scrollable list shows only grouped missing
+or 0 V periods longer than 10 minutes and the next observed voltage, newest
+first. Exactly 10 minutes and shorter periods are omitted. An interval already
+present at the start of the selected range is marked as such, and a return
+outside the range is not invented. These are sample times, not exact switching
+times: a missing reading can also be a communication failure. Older five-minute
+readings are less precise.
 Missing or failed samples break the line, rather than becoming zero. Counters
 can reset at day/month boundaries and are not interval consumption.
 Recording cannot reconstruct earlier readings.
@@ -471,13 +545,13 @@ includes the telemetry database and environments; the application's portable
 
 ## Independent garden and appliance fault groups
 
-When 16 outputs are configured (Tapo or a second relay board):
+When at least 16 outputs are configured (Tapo or a second relay board):
 
 - **Garden, stations 1-8:** a relay/pump command or status-read failure latches
   the garden group OFF and attempts to stop only this group, pump first.
   Appliance runs and hot-water requests are not cancelled. Check the garden
   hardware and restart the controller before resuming garden operation.
-- **Appliances, stations 9-16:** a failed command or explicit status read latches
+- **Appliances, stations 9 and above:** a failed command or explicit status read latches
   only that station's fault, cancels its logical run and marks its history Unknown.
   A failed ON receives one safety OFF attempt, not a repeated ON. No automatic
   restart/retry is performed for ordinary plugs. Reconnection or a successful
@@ -493,7 +567,7 @@ When 16 outputs are configured (Tapo or a second relay board):
 
 Desktop and phone show garden health and individual appliance faults, without
 disabling unaffected controls. **Stop Garden (1-8)** stops/suppresses only garden
-outputs; **Stop Appliances (9-16)** stops/suppresses only appliance outputs.
+outputs; **Stop Appliances** stops/suppresses all configured appliance outputs.
 **Stop Everything** (the former STOP ALL) attempts OFF on both groups, even if an
 output is unreachable. Failed OFF is never proof of physical isolation.
 Rain Pause still applies across groups according to saved exemptions.
@@ -558,7 +632,8 @@ browser. It does not replace the background controller. The web server talks
 to that controller over its existing private local socket and binds only to
 `127.0.0.1`; it cannot be opened directly to the LAN or internet.
 
-The home page shows all 16 channel positions in a compact three-column grid
+The home page shows at least 16 channel positions, or all 24 when configured,
+in a compact three-column grid
 (two columns on screens narrower than 360 CSS pixels). Each button shows a
 channel number, shortened name and text status. Unconfigured positions remain
 visible as unavailable. Tap a button to open a dedicated view containing only
@@ -674,7 +749,7 @@ The computer can set an optional per-channel maximum; requests above it are reje
 While active, its button turns blue and reads **Now running until stopped**;
 use the separate **STOP** button to end the run.
 For channels 1-7 it is offered only when the channel's master pump exclusion
-has been saved on the home computer. Independent channels 9-16 do not need that
+has been saved on the home computer. Independent appliance channels do not need that
 exclusion. It is disabled when a manual maximum is set. The controller rejects
 continuous starts that violate these requirements. Removing a primary channel's
 exclusion stops its active continuous run instead of turning on the pump. Rain Pause exemption
@@ -694,7 +769,7 @@ Restart both the controller and phone services and reopen the desktop app when
 installing this change. Restarting the controller attempts to turn all outputs
 off; active saved schedules may start again, but manual runs do not resume.
 Choose a safe time to restart. Manual timers are disabled until the updated
-controller is running. Settings saved by the updated app use version 10 and cannot
+controller is running. Settings saved by the updated app use version 11 or 12 and cannot
 be read by an older controller. Service
 protocol 2 represents continuous remaining time as JSON `null`, and older
 desktop processes will report an incompatible service until reopened.
@@ -745,8 +820,8 @@ names, schedules, autosave, manual operation, and Rain Pause exemptions just
 like other zones, but **never operate channel 8's master pump**. Channel 8 serves
 only zones 1-7. Daily and weekly overviews include configured second-board channels.
 New second-board schedules start disabled. Settings for either board count
-are saved in version 10, including per-zone master pump exclusions, manual limits,
-optional continuous-run reminders, and appliance 24/7 routine mode.
+are saved in version 11, including per-zone master pump exclusions, manual limits,
+optional continuous-run reminders, appliance 24/7 routine mode and random override.
 
 To disable the second board, stop the service while it is still reachable
 (so its outputs can be switched OFF), remove its `--second-*` arguments, and
@@ -809,7 +884,7 @@ Open the service-connected desktop:
 
 The service connects to `192.168.0.99`, port `4196`, slave ID `1`. Service startup
 attempts OFF on configured outputs and verifies normal synchronous commands.
-When 16 outputs are configured, an unreachable appliance faults only its station;
+When 16 or 24 outputs are configured, an unreachable appliance faults only its station;
 a garden hardware failure latches the garden group, not working appliances.
 Off-peak hot-water OFF is requested and confirmed asynchronously.
 Saved routines that are scheduled now can start on healthy outputs, except
@@ -830,8 +905,15 @@ Request timeouts are not retried: a command may have succeeded before its reply
 was lost. Status polling reconciles the result.
 The local Unix socket is private to the user (mode 0600); there is no network
 control listener. File locks prevent duplicate service owners using the same
-configuration or relay host/port. Multiple desktop windows are supported;
-saving stale edits is rejected rather than overwriting another window's changes.
+configuration or relay host/port. Only one desktop app can run per Linux user,
+even with a different `--socket` argument. A second launch displays an
+"already running" message and exits without connecting to the controller.
+The desktop lock is released automatically when its process exits, including
+after a crash; the lock file may remain and should not be deleted to bypass it.
+A frozen desktop still holds its lock: close that desktop process before
+reopening, leaving the controller and phone services running independently.
+This prevents duplicate desktops; it does not detect or repair a hang.
+Saving stale edits is rejected rather than overwriting another client's changes.
 
 The network adapter in [waveshare_relay.py](waveshare_relay.py) uses RTU CRC16,
 checks response addresses, functions, CRCs, write echoes, and coil readback.
@@ -844,7 +926,7 @@ integrity. Other programs and the board's digital inputs can change outputs;
 use command-compatible, non-linkage relay modes and avoid competing controllers.
 
 Hardware communication errors follow the garden/appliance fault policy above.
-An eight-output controller stops the whole garden; with 16 outputs the groups
+An eight-output controller stops the whole garden; with 16 or 24 outputs the groups
 are isolated. The app shows affected group/station faults and uncertain output
 states. Stop Everything remains available to attempt OFF commands. Requests are synchronous:
 the GUI may pause during network operations; a failed all-channel OFF sequence
@@ -893,9 +975,9 @@ write also requires a separate readback transaction.
   incomplete pairs. Click a garden or cell to open its settings. Both windows can remain open together and update as you edit.
   Both support hiding disabled routines, label unsaved edits, and exclude the
   master pump. Comparisons are within the same weekday, not across days.
-  Both overviews follow the **Channels 1-8 / Channels 9-16** selector, including
+  Both overviews follow the channel-bank selector, including
   while already open, and identify the displayed bank in their summary.
-  Channel numbers and navigation retain their original identities (9-16 are
+  Channel numbers and navigation retain their original identities (appliances are
   not renumbered). Conflict warnings still compare all configured enabled
   garden relays, including the other bank.
 - The compact opening window is 940 x 760, with a minimum size of 940 x 620.
@@ -912,7 +994,7 @@ write also requires a separate readback transaction.
   separately for each relay.
   The selected channel's panel also explains its master pump and Rain Pause
   settings and provides switches below the schedule. The summary marks changed exclusions
-  as unsaved until applied. Channels 9-16 show pump independence rather than a
+  as unsaved until applied. Appliance channels 9-24 show pump independence rather than a
   pump switch; the sidebar controls remain available.
 - Enable its routine, then set up to **four independent watering windows for
   each weekday** in the daily schedule. Matching start/stop pairs use muted
@@ -956,7 +1038,7 @@ write also requires a separate readback transaction.
   load without losing either board's configuration. Master pump participation
   is unchanged by migration; version 7 settings also load with no manual limit.
   Version 8 loads with reminders disabled. Version 9 loads with 24/7 mode off;
-  version 10 is written on the next save.
+  version 10 loads with random override off. Version 11 is written on the next save.
 - Validation updates while typing. Valid edits are saved and applied
   automatically about one second after you stop editing, across **all stored zones
   and the preserved channel 8 settings**. Incomplete or invalid settings are
@@ -966,10 +1048,10 @@ write also requires a separate readback transaction.
 - **Timetables** saves and loads named schedule profiles, such as **Summer** and
   **Winter**. Choose **Save current as...**, enter a name (1-40 characters), and
   confirm before replacing an existing profile. The window follows the
-  **Channels 1-8 / Channels 9-16** selector and clearly labels its group.
+  channel-bank selector and clearly labels its group.
   Saving/loading affects only that group's eight channels; the other group's
   saved schedules, selected profile and recovery timetable remain unchanged.
-  Both groups can use the same profile name independently. Valid pending edits
+  Groups can use the same profile name independently. Valid pending edits
   in the selected group are saved first; invalid edits in that group must be fixed.
   Pending edits in the other bank remain untouched (ordinary autosave still applies).
   Profiles contain the group's weekday times, routine enabled state,
@@ -992,9 +1074,10 @@ write also requires a separate readback transaction.
   a corrupt file prevents startup rather than silently discarding profiles.
   Older version-1 files are read without changing their schedules: eight-channel
   profiles go into channels 1-8; sixteen-channel profiles split into both groups
-  retaining their names. The next profile save/load writes format version 2.
+  retaining their names. Profile saves use format 2, or format 3 when the
+  channels 17-24 group contains profiles.
   Older app/service versions cannot read this format; update both together.
-  Full-system backups cover both banks and include this named-profile file.
+  Full-system backups cover all configured banks and include this named-profile file.
 - Red indicates a commanded/confirmed energized relay, bright green an enabled
   schedule that is active at the current time, and grey no current watering
   window. A faulted garden group or ordinary appliance has a pale-red status dot.
@@ -1008,7 +1091,7 @@ write also requires a separate readback transaction.
   whenever that zone is watering. Choose 10 minutes (default), 30 minutes, one
   hour, a custom duration from 1 to 1440 minutes, or **Until stopped**. Continuous
   operation requires confirmation, and channels 1-7 also require a saved pump
-  exclusion. Independent channels 9-16 do not. The duration
+  exclusion. Independent appliance channels do not. The duration
   selector is to the left of the run button; choosing a duration does not start
   a run. For **Custom**, enter minutes or hours (for example **30** or **2.5h**)
   in the box that appears, then press
@@ -1017,7 +1100,7 @@ write also requires a separate readback transaction.
   and approximate end time. The phone displays the list above the channels.
   The list reports controller state, not proof of physical device movement.
 - **Backup** now creates an **encrypted full sprinkler-system backup**, on desktop
-  and phone, rather than a settings-only JSON export. It includes both banks'
+  and phone, rather than a settings-only JSON export. It includes all banks'
   saved settings and group pauses, all named timetables and selections, Rain Pause,
   relay connection details, Tapo assignments and credentials, the standard
   `phone-password` file beside settings, activity history, installed user service
@@ -1118,10 +1201,13 @@ write also requires a separate readback transaction.
   Rain Pause is on for that zone.
   For timed windows, suppression is not persisted: restarting the service or PC during a saved
   window starts that routine again unless Rain Pause is enabled for that zone. Closing or
-  reopening the desktop does not clear suppression. In contrast, stopping a saved
-  24/7 routine disables it persistently until explicitly re-enabled.
+  reopening the desktop does not clear suppression. Without random override, stopping
+  a saved 24/7 routine disables it persistently until explicitly re-enabled. Stopping
+  a random window instead preserves the saved routine and suppresses that random
+  window across restarts.
 - A manual watering run replaces that zone's current scheduled run; when the
-  timed override ends, the routine does not resume in the same window.
+  timed override ends, the timed routine does not resume in the same window.
+  Random mode instead starts a new random OFF period after the manual run.
   Disabling a routine and saving stops its scheduled run, but does not cancel
   an independent manual run; use **STOP THIS ZONE** for that.
 
@@ -1139,8 +1225,8 @@ This setting autosaves independently of the Rain Pause exclusion: an excluded
 zone still runs its schedule and manual watering, but does not start or keep
 the pump running. If another non-excluded zone is running, the pump stays on.
 Changing only the pump exclusion during a run updates pump demand without
-restarting or cancelling the zone. Channel 8 and channels 9-16 have no pump
-exclusion control; channels 9-16 are already independent of the pump.
+restarting or cancelling the zone. Channel 8 and appliance channels 9-24 have no pump
+exclusion control; appliance channels are already independent of the pump.
 
 The app opens the first zone valve before starting the pump. The pump stays ON
 while non-excluded zones on channels 1-7 are running and stops before their last valve closes.

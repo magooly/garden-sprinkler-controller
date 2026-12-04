@@ -69,7 +69,7 @@ class TimelineTests(unittest.TestCase):
         self.assertTrue(result["warning"])
 
     def test_bad_channel_rejected(self):
-        for channel in (None, True, 7, 16, "8"):
+        for channel in (None, True, 7, 24, "8"):
             with self.assertRaises(ValueError):
                 self.history.timeline(channel, self.now)
 

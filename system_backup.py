@@ -131,10 +131,12 @@ def boards_snapshot(relay) -> list[dict]:
 
 def capture(config: Path, relay, history, zones=None) -> dict:
     profiles = TimetableProfiles(config)
+    extended_profiles = bool(profiles.groups[16].profiles or profiles.groups[16].selected)
     timetables = {
-        "version": 2, "groups": {
+        "version": 3 if extended_profiles else 2, "groups": {
             str(bank): {"selected": group.selected, "profiles": group.profiles}
             for bank, group in profiles.groups.items()
+            if bank != 16 or extended_profiles
         },
     }
     mapping = json.loads(mapping_path(config).read_text(encoding="utf-8")) if mapping_path(config).exists() else None
@@ -218,8 +220,8 @@ def validate(payload: object) -> None:
     mapping = payload["mapping"]
     if mapping is not None:
         plugs = decode_mapping(mapping)
-        if len(boards) != 1 or len(zones) != 16:
-            raise ValueError("Tapo backup must use one primary board and 16 channels.")
+        if len(boards) != 1 or len(zones) != 8 + len(plugs):
+            raise ValueError("Tapo backup must use one primary board and match its plug slots.")
         if any(plugs) and payload["credentials"] is None:
             raise ValueError("Assigned Tapo plugs require backed-up credentials.")
     elif len(zones) < len(boards) * 8:
@@ -235,7 +237,7 @@ def validate(payload: object) -> None:
         raise ValueError("Invalid backed-up phone sign-in password.")
     with tempfile.TemporaryDirectory() as directory:
         profiles = payload["timetables"]
-        if not isinstance(profiles, dict) or profiles.get("version") != 2:
+        if not isinstance(profiles, dict) or profiles.get("version") not in (2, 3):
             raise ValueError("Invalid backed-up timetable groups.")
         config = Path(directory) / "settings.json"
         _save_json(config.with_name(config.name + ".timetables.json"), profiles)
@@ -247,7 +249,7 @@ def validate(payload: object) -> None:
         if (
             not isinstance(row, (list, tuple)) or len(row) != 5
             or any(not isinstance(row[index], str) for index in (0, 2, 3, 4))
-            or (row[1] is not None and (type(row[1]) is not int or row[1] not in range(16)))
+            or (row[1] is not None and (type(row[1]) is not int or row[1] not in range(24)))
         ):
             raise ValueError("Invalid backed-up history event.")
     files = payload["service_files"]

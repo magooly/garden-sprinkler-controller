@@ -71,8 +71,9 @@ The personal release key is kept on the controller computer in the private
 `~/.config/garden-sprinkler-launcher/` directory, not in this project. Losing
 it means a future differently signed build requires uninstalling the old app
 first. This directory is not included in the app's portable `.sprinkler-backup`
-exports. Refreshed complete local encrypted `.tar.gz.gpg` recovery archives
-include it and the signed APK when present; neither is published to GitHub.
+exports. Complete local application archives can include it and the signed APK;
+check the archive contents. Unencrypted archives contain the signing password
+and must be kept private. Neither the key nor its password is published to GitHub.
 
 Building or using this launcher does not restart or modify the sprinkler
 controller, schedules, Tailscale account, or phone web service.

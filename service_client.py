@@ -27,7 +27,7 @@ class ServiceClient:
             raise OSError("Incompatible service reply. Update/restart the service and app together.")
         zones = decode_zones(data["settings"])
         channel_count = data.get("channel_count", 8)
-        if type(channel_count) is not int or channel_count not in (8, 16) or channel_count > len(zones):
+        if type(channel_count) is not int or channel_count not in (8, 16, 24) or channel_count > len(zones):
             raise OSError("Invalid configured channel count in service reply.")
         if hasattr(self, "zones") and (
             len(zones) != len(self.zones) or channel_count != self.channel_count
@@ -63,6 +63,7 @@ class ServiceClient:
         self.history_filters_supported = data.get("history_filters_supported") is True
         self.continuous_reminders_supported = data.get("continuous_reminders_supported") is True
         self.continuous_schedule_supported = data.get("continuous_schedule_supported") is True
+        self.random_routine_supported = data.get("random_routine_supported") is True
         self.history_warning = data.get("history_warning", "")
         self.timetables = data.get("timetables")
         self.timetable_groups = data.get("timetable_groups")
@@ -135,6 +136,8 @@ class ServiceClient:
         try:
             if any(zone.continuous_schedule for zone in zones) and not self.continuous_schedule_supported:
                 raise ValueError("Restart the updated controller service and reopen the desktop before saving a 24/7 routine.")
+            if any(zone.random_routine.enabled for zone in zones) and not self.random_routine_supported:
+                raise ValueError("Restart the updated controller service and reopen the desktop before saving a random routine.")
             self.command("save", settings=encode_zones(zones), revision=self.revision)
         except ValueError as exc:
             if str(exc).startswith("Unsupported settings format"):

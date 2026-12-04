@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
 import tempfile
 import time
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Protocol
 
 ZONE_COUNT = 8
-MAX_ZONE_COUNT = 16
+MAX_ZONE_COUNT = 24
 # Set to None to restore the original eight independent zones, including the
 # preserved channel 8 name/schedule. Channel numbers here are zero-based.
 MASTER_PUMP_CHANNEL: int | None = 7
@@ -23,6 +24,53 @@ TEST_SECONDS = 10 * 60
 MAX_MANUAL_MINUTES = 1440
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 WINDOW_COUNT = 4
+
+
+@dataclass(frozen=True)
+class RandomRoutine:
+    enabled: bool = False
+    start: str = "18:00"
+    stop: str = "04:00"
+    minimum_minutes: int = 3
+    maximum_minutes: int = 15
+    stopped_window: str | None = None
+
+    def validate(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ValueError("Random routine enabled must be true or false.")
+        if not isinstance(self.start, str) or not isinstance(self.stop, str):
+            raise ValueError("Random routine start and stop must be times.")
+        if parse_time(self.start) == parse_time(self.stop):
+            raise ValueError("Random routine start and stop must differ.")
+        if (type(self.minimum_minutes) is not int or type(self.maximum_minutes) is not int
+                or not 1 <= self.minimum_minutes <= self.maximum_minutes <= MAX_MANUAL_MINUTES):
+            raise ValueError("Random duration range must be 1 to 1440 minutes, minimum before maximum.")
+        if self.stopped_window is not None:
+            if not isinstance(self.stopped_window, str):
+                raise ValueError("Invalid stopped random window.")
+            try:
+                date.fromisoformat(self.stopped_window)
+            except ValueError as exc:
+                raise ValueError("Invalid stopped random window.") from exc
+
+    def window(self, now: datetime) -> tuple[datetime, datetime] | None:
+        start, stop = parse_time(self.start), parse_time(self.stop)
+        minute = now.hour * 60 + now.minute
+        if start < stop:
+            if not start <= minute < stop:
+                return None
+            day = now.date()
+        else:
+            if minute >= start:
+                day = now.date()
+            elif minute < stop:
+                day = now.date() - timedelta(days=1)
+            else:
+                return None
+        beginning = datetime.combine(day, datetime.min.time()).replace(hour=start // 60, minute=start % 60)
+        ending = datetime.combine(day + timedelta(days=stop < start), datetime.min.time()).replace(
+            hour=stop // 60, minute=stop % 60)
+        return beginning, ending
 
 
 def parse_manual_duration(value: str) -> int:
@@ -116,7 +164,7 @@ def overlapping_windows(row: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
 
 
 def next_scheduled_start(zone: Zone, now: datetime) -> datetime | None:
-    if not zone.enabled or zone.continuous_schedule:
+    if not zone.enabled or zone.continuous_schedule or zone.random_routine.enabled:
         return None
     candidates = []
     for offset in range(8):
@@ -146,6 +194,7 @@ class Zone:
     max_manual_minutes: int | None = None
     continuous_reminder_minutes: int | None = None
     continuous_schedule: bool = False
+    random_routine: RandomRoutine = field(default_factory=RandomRoutine)
 
     def validate(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -156,6 +205,9 @@ class Zone:
             raise ValueError("Routine enabled must be true or false.")
         if type(self.continuous_schedule) is not bool:
             raise ValueError("24/7 routine must be true or false.")
+        if not isinstance(self.random_routine, RandomRoutine):
+            raise ValueError("Invalid random routine.")
+        self.random_routine.validate()
         if type(self.rain_pause_exempt) is not bool:
             raise ValueError("Rain Pause exemption must be true or false.")
         if type(self.pump_exempt) is not bool:
@@ -212,7 +264,7 @@ class Zone:
         return bool(self.scheduled_windows(now))
 
     def scheduled_windows(self, now: datetime) -> tuple[tuple[str, str], ...]:
-        if not self.enabled:
+        if not self.enabled or self.random_routine.enabled:
             return ()
         if self.continuous_schedule:
             return () if self.paused_windows[0] else (("24/7", "24/7"),)
@@ -238,13 +290,15 @@ def default_zones(count: int = ZONE_COUNT) -> list[Zone]:
 
 
 def validate_zones(zones: list[Zone], *, first_channel: int = 0) -> None:
-    if len(zones) not in (ZONE_COUNT, MAX_ZONE_COUNT):
-        raise ValueError("Exactly 8 or 16 zones are required.")
+    if len(zones) not in (8, 16, 24):
+        raise ValueError("Exactly 8, 16 or 24 zones are required.")
     for index, zone in enumerate(zones):
         try:
             zone.validate()
             if zone.continuous_schedule and index + first_channel < 8:
-                raise ValueError("24/7 routines are available only for stations 9-16.")
+                raise ValueError("24/7 routines are available only for stations 9-16 and above.")
+            if zone.random_routine.enabled and index + first_channel < 8:
+                raise ValueError("Random routines are available only for Tapo stations.")
         except ValueError as exc:
             raise ValueError(f"Zone {index + 1}: {exc}") from exc
 
@@ -256,13 +310,15 @@ def load_zones(path: Path) -> list[Zone]:
 
 
 def decode_zones(data: object) -> list[Zone]:
-    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
-        raise ValueError("Unsupported settings format; expected version 1 through 10.")
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in range(1, 13):
+        raise ValueError("Unsupported settings format; expected version 1 through 12.")
     records = data.get("zones")
     if not isinstance(records, list):
         raise ValueError("Settings must contain a list of zones.")
     if data["version"] < 6 and len(records) != ZONE_COUNT:
         raise ValueError("Legacy settings must contain exactly 8 zones.")
+    if len(records) == 24 and data["version"] < 12:
+        raise ValueError("24-zone settings require version 12.")
     zones = []
     for record in records:
         if not isinstance(record, dict):
@@ -297,6 +353,8 @@ def decode_zones(data: object) -> list[Zone]:
                 expected_fields.add("continuous_reminder_minutes")
             if data["version"] >= 10:
                 expected_fields.add("continuous_schedule")
+            if data["version"] >= 11:
+                expected_fields.add("random_routine")
             if set(record) != expected_fields:
                 raise ValueError("Zone settings contain unexpected or missing fields.")
             if not isinstance(record["schedule"], list):
@@ -323,6 +381,11 @@ def decode_zones(data: object) -> list[Zone]:
             rain_pause_exempt = record["rain_pause_exempt"]
             if type(rain_pause_exempt) is not bool:
                 raise ValueError("Each zone rain_pause_exempt value must be true or false.")
+        random_data = record["random_routine"] if data["version"] >= 11 else None
+        if data["version"] >= 11 and (not isinstance(random_data, dict) or set(random_data) != {
+            "enabled", "start", "stop", "minimum_minutes", "maximum_minutes", "stopped_window"
+        }):
+            raise ValueError("Invalid random routine settings.")
         zones.append(Zone(
             name=record["name"], enabled=record["enabled"], schedule=schedule,
             paused_windows=paused_windows,
@@ -331,6 +394,7 @@ def decode_zones(data: object) -> list[Zone]:
             max_manual_minutes=record["max_manual_minutes"] if data["version"] >= 8 else None,
             continuous_reminder_minutes=record["continuous_reminder_minutes"] if data["version"] >= 9 else None,
             continuous_schedule=record["continuous_schedule"] if data["version"] >= 10 else False,
+            random_routine=RandomRoutine(**random_data) if random_data is not None else RandomRoutine(),
         ))
     validate_zones(zones)
     return zones
@@ -344,7 +408,7 @@ def save_zones(path: Path, zones: list[Zone]) -> None:
 def encode_zones(zones: list[Zone]) -> dict[str, object]:
     validate_zones(zones)
     return {
-        "version": 10,
+        "version": 12 if len(zones) == 24 else 11,
         "zones": [
             {
                 "name": zone.name.strip(),
@@ -356,6 +420,14 @@ def encode_zones(zones: list[Zone]) -> dict[str, object]:
                 "max_manual_minutes": zone.max_manual_minutes,
                 "continuous_reminder_minutes": zone.continuous_reminder_minutes,
                 "continuous_schedule": zone.continuous_schedule,
+                "random_routine": {
+                    "enabled": zone.random_routine.enabled,
+                    "start": zone.random_routine.start,
+                    "stop": zone.random_routine.stop,
+                    "minimum_minutes": zone.random_routine.minimum_minutes,
+                    "maximum_minutes": zone.random_routine.maximum_minutes,
+                    "stopped_window": zone.random_routine.stopped_window,
+                },
             }
             for zone in zones
         ],
@@ -429,11 +501,12 @@ class Controller:
         channel_count: int | None = None,
         activity: Callable[[int | None, str, str, str], None] | None = None,
         available_channels: frozenset[int] | None = None,
+        random_channels: frozenset[int] = frozenset(),
     ) -> None:
         validate_zones(zones)
         self.channel_count = len(zones) if channel_count is None else channel_count
-        if self.channel_count not in (8, 16) or self.channel_count > len(zones):
-            raise ValueError("Configured channel count must be 8 or 16 and fit the zone settings.")
+        if self.channel_count not in (8, 16, 24) or self.channel_count > len(zones):
+            raise ValueError("Configured channel count must be 8, 16 or 24 and fit the zone settings.")
         self.available_channels = (
             frozenset(range(self.channel_count)) if available_channels is None else available_channels
         )
@@ -444,15 +517,21 @@ class Controller:
         self.clock = clock
         self.runs: dict[int, Run] = {}
         self.blocked: dict[int, set[tuple[date, str, str]]] = {}
+        self.random_channels = random_channels
+        self.random_waits: dict[int, tuple[str, float]] = {}
         self.closed = False
         self.operation_held = False
         self.rain_paused = rain_paused
         self.master_channel = MASTER_PUMP_CHANNEL
         self.pump_on = False
         self.activity = activity
-        self.split_groups = self.channel_count == 16
+        self.split_groups = self.channel_count >= 16
         self.garden_fault = ""
         self.channel_faults: dict[int, str] = {}
+        for channel, zone in enumerate(self.zones):
+            if zone.random_routine.enabled and channel not in self.random_channels:
+                self.channel_faults[channel] = "Random routine requires an assigned non-hot-water Tapo plug."
+                logging.error("Station %s: %s", channel + 1, self.channel_faults[channel])
         errors: list[Exception] = []
         for channel in self._shutdown_channels():
             if channel < 8 and self.garden_fault:
@@ -468,6 +547,7 @@ class Controller:
     def fail_station(self, channel: int, error: Exception) -> None:
         self.channel_faults[channel] = str(error)
         self.runs.pop(channel, None)
+        self.random_waits.pop(channel, None)
         self._record(channel, "STATION FAULT", str(error))
         logging.error("Station %s fault; other stations remain enabled: %s", channel + 1, error)
 
@@ -501,8 +581,10 @@ class Controller:
             self.stop_all(now, reason=reason)
             return
         for channel in self._shutdown_channels():
-            if channel // 8 != bank // 8:
+            if (channel < 8) != (bank == 0):
                 continue
+            if suppress:
+                self._stop_random_window(channel, now)
             try:
                 self.backend.set_relay(channel, False)
             except (OSError, RuntimeError) as error:
@@ -519,7 +601,7 @@ class Controller:
             self.runs.pop(channel, None)
             if channel == self.master_channel:
                 self.pump_on = False
-            if suppress and self.zones[channel].continuous_schedule:
+            if suppress and self.zones[channel].continuous_schedule and not self.zones[channel].random_routine.enabled:
                 self.zones[channel] = replace(self.zones[channel], enabled=False)
             for window in self._current_windows(channel, now):
                 self._block(channel, window, self.blocked)
@@ -529,10 +611,13 @@ class Controller:
             raise ValueError("Choose a faulted appliance station.")
         if self.operation_held or self.closed:
             raise ValueError("Operation is held or controller is closed.")
+        if self.zones[channel].random_routine.enabled and channel not in self.random_channels:
+            raise ValueError("Disable random mode before retrying an ineligible station.")
         if not self._write(channel, False):
             return
         del self.channel_faults[channel]
-        if self.zones[channel].continuous_schedule:
+        self.random_waits.pop(channel, None)
+        if self.zones[channel].continuous_schedule and not self.zones[channel].random_routine.enabled:
             self.zones[channel] = replace(self.zones[channel], enabled=False)
         self._record(channel, "OFF", "Explicit retry confirmed OFF; select Run to start")
         for window in self._current_windows(channel, now):
@@ -628,9 +713,10 @@ class Controller:
         """Stop immediately and suppress only currently active schedule windows."""
         if channel == self.master_channel:
             raise RuntimeError("The master pump is controlled automatically by garden zones.")
+        self._stop_random_window(channel, now)
         run = self.runs.get(channel)
         self._off(channel, reason)
-        if self.zones[channel].continuous_schedule:
+        if self.zones[channel].continuous_schedule and not self.zones[channel].random_routine.enabled:
             self.zones[channel] = replace(self.zones[channel], enabled=False)
         if run is not None and run.source == "Routine":
             self._block(channel, run.window_key, self.blocked)
@@ -670,6 +756,7 @@ class Controller:
         if maximum is not None and not continuous and duration > maximum * 60:
             raise ValueError(f"Manual duration exceeds this channel's {maximum}-minute maximum.")
         active_windows = self._current_windows(channel, now)
+        self.random_waits.pop(channel, None)
         self._on(channel, Run(
             "Continuous" if continuous else "Test" if test else "Manual",
             None if continuous else self.clock() + duration,
@@ -696,6 +783,8 @@ class Controller:
         # A changed routine cancels its scheduled run; manual runs are independent.
         for channel, zone in enumerate(zones):
             previous = self.zones[channel]
+            if zone.random_routine != previous.random_routine:
+                self.random_waits.pop(channel, None)
             if zone.continuous_schedule and (
                 not previous.continuous_schedule or (zone.enabled and not previous.enabled)
                 or (previous.paused_windows[0] and not zone.paused_windows[0])
@@ -726,7 +815,7 @@ class Controller:
             ) != previous:
                 run = self.runs.get(channel)
                 if run is not None and (
-                    run.source == "Routine"
+                    run.source in ("Routine", "Random")
                     or (self.rain_paused and previous.rain_pause_exempt
                         and not zone.rain_pause_exempt)
                 ):
@@ -766,6 +855,9 @@ class Controller:
                 continue
             if self.rain_paused and not zone.rain_pause_exempt:
                 continue
+            if zone.random_routine.enabled:
+                self._tick_random(channel, zone, now, monotonic_now)
+                continue
             if channel in self.blocked:
                 self.blocked[channel] = {
                     window for window in self.blocked[channel] if window[0] in (now.date(), date.min)
@@ -803,6 +895,49 @@ class Controller:
                     now,
                 )
 
+    def _stop_random_window(self, channel: int, now: datetime) -> None:
+        zone = self.zones[channel]
+        routine = zone.random_routine
+        window = routine.window(now) if routine.enabled else None
+        if window is not None:
+            stopped = window[0].date().isoformat()
+            self.zones[channel] = replace(zone, random_routine=replace(routine, stopped_window=stopped))
+            self.random_waits.pop(channel, None)
+
+    def _tick_random(self, channel: int, zone: Zone, now: datetime, monotonic_now: float) -> None:
+        if channel not in self.random_channels:
+            return
+        routine = zone.random_routine
+        window = routine.window(now)
+        run = self.runs.get(channel)
+        if run is not None and run.source != "Random":
+            if run.deadline is not None and monotonic_now >= run.deadline:
+                self._off(channel, "Manual timer ended")
+            return
+        if window is None or routine.stopped_window == window[0].date().isoformat():
+            self.random_waits.pop(channel, None)
+            if run is not None and run.source == "Random":
+                self._off(channel, "Random window ended")
+            return
+        if run is not None:
+            if run.deadline is not None and monotonic_now >= run.deadline:
+                self._off(channel, "Random ON period ended")
+                self.random_waits[channel] = (
+                    window[0].date().isoformat(),
+                    monotonic_now + random.randint(routine.minimum_minutes, routine.maximum_minutes) * 60,
+                )
+            return
+        key = window[0].date().isoformat()
+        waiting = self.random_waits.get(channel)
+        if waiting is None or waiting[0] != key:
+            self.random_waits[channel] = (
+                key, monotonic_now + random.randint(routine.minimum_minutes, routine.maximum_minutes) * 60,
+            )
+        elif monotonic_now >= waiting[1]:
+            self.random_waits.pop(channel, None)
+            duration = random.randint(routine.minimum_minutes, routine.maximum_minutes) * 60
+            self._on(channel, Run("Random", monotonic_now + duration), now)
+
     def set_rain_pause(self, paused: bool, now: datetime) -> None:
         if self.closed:
             raise RuntimeError("Controller is closed.")
@@ -827,6 +962,7 @@ class Controller:
                         continue
                 elif self.zones[channel].rain_pause_exempt:
                     continue
+                self.random_waits.pop(channel, None)
                 try:
                     if channel not in requested:
                         if not self._write(channel, False):

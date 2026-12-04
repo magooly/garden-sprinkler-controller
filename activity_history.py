@@ -60,7 +60,7 @@ class ActivityHistory:
             if not category.isascii() or not category.isdecimal() or len(category) > 2:
                 raise ValueError("Invalid history filter.")
             channel = int(category)
-            if channel not in range(16):
+            if channel not in range(24):
                 raise ValueError("Invalid history filter.")
             conditions[category] = (" WHERE channel = ?", (channel,))
         where, params = conditions[category]
@@ -86,7 +86,7 @@ class ActivityHistory:
         }
 
     def timeline(self, channel: int, now: datetime | None = None, hours: int = 24) -> dict[str, object]:
-        if type(channel) is not int or channel not in range(8, 16):
+        if type(channel) is not int or channel not in range(8, 24):
             raise ValueError("Choose a Tapo channel.")
         if type(hours) is not int or hours not in (6, 24, 168):
             raise ValueError("Choose 6, 24 or 168 hours of history.")

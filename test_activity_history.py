@@ -24,7 +24,7 @@ class ActivityHistoryTests(unittest.TestCase):
             self.assertEqual(history.page(25, "0")["events"][0]["reason"], "4")
             self.assertEqual(history.page(0, "system")["total"], 2)
             self.assertEqual(history.page(0, "faults")["events"][0]["event"], "FAULT")
-            for invalid in ("16", "-1", "", "00x", [], None):
+            for invalid in ("24", "-1", "", "00x", [], None):
                 with self.assertRaises(ValueError):
                     history.page(0, invalid)
 

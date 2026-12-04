@@ -12,6 +12,7 @@ from controller import (
     MANUAL_SECONDS,
     TEST_SECONDS,
     Controller,
+    RandomRoutine,
     Zone,
     copy_day_times,
     default_zones,
@@ -28,6 +29,128 @@ from controller import (
 )
 
 MONDAY = datetime(2026, 10, 26, 6, 0)
+
+
+class RandomRoutineTests(unittest.TestCase):
+    def make_controller(self):
+        class Relays:
+            def __init__(self):
+                self.states = [False] * 16
+
+            def set_relay(self, channel, state):
+                self.states[channel] = state
+
+        zones = default_zones(16)
+        zones[8] = replace(zones[8], enabled=True, continuous_schedule=True,
+                           random_routine=RandomRoutine(enabled=True, minimum_minutes=3, maximum_minutes=3))
+        clock = [0]
+        relays = Relays()
+        return Controller(zones, relays, lambda: clock[0], random_channels=frozenset({8})), relays, clock
+
+    def test_overnight_window_uses_start_day_and_excludes_end(self):
+        routine = RandomRoutine(enabled=True)
+        monday = datetime(2026, 10, 26, 18)
+        self.assertEqual(routine.window(monday), (monday, monday + timedelta(hours=10)))
+        self.assertEqual(routine.window(monday + timedelta(hours=9)), (monday, monday + timedelta(hours=10)))
+        self.assertIsNone(routine.window(monday + timedelta(hours=10)))
+
+    def test_random_mode_overrides_saved_routine_and_stops_at_window_end(self):
+        class Relays:
+            def __init__(self):
+                self.states = [False] * 16
+
+            def set_relay(self, channel, state):
+                self.states[channel] = state
+
+        zones = default_zones(16)
+        zones[8] = replace(zones[8], enabled=True, continuous_schedule=True,
+                           random_routine=RandomRoutine(enabled=True, minimum_minutes=3, maximum_minutes=3))
+        relays = Relays()
+        clock = [0]
+        controller = Controller(zones, relays, lambda: clock[0], random_channels=frozenset({8}))
+        start = datetime(2026, 10, 26, 18)
+        with patch("controller.random.randint", return_value=3):
+            controller.tick(start)
+            self.assertFalse(relays.states[8])
+            clock[0] = 180
+            controller.tick(start + timedelta(minutes=3))
+            self.assertTrue(relays.states[8])
+            clock[0] = 360
+            controller.tick(start + timedelta(minutes=6))
+            self.assertFalse(relays.states[8])
+            clock[0] = 540
+            controller.tick(start + timedelta(minutes=9))
+            self.assertTrue(relays.states[8])
+            controller.tick(start + timedelta(hours=10))
+            self.assertFalse(relays.states[8])
+            controller.tick(start + timedelta(hours=11))
+            self.assertFalse(relays.states[8])
+        disabled = list(controller.zones)
+        disabled[8] = replace(disabled[8], random_routine=replace(disabled[8].random_routine, enabled=False))
+        controller.apply(disabled, start + timedelta(hours=11))
+        self.assertTrue(relays.states[8])
+
+    def test_manual_timer_expires_outside_or_after_stopping_window(self):
+        for now, stop_first in ((datetime(2026, 10, 26, 12), False),
+                                (datetime(2026, 10, 26, 19), True)):
+            with self.subTest(now=now):
+                controller, relays, clock = self.make_controller()
+                if stop_first:
+                    controller.stop(8, now)
+                controller.start_manual(8, now, duration_minutes=1)
+                self.assertTrue(relays.states[8])
+                clock[0] = 60
+                controller.tick(now + timedelta(minutes=1))
+                self.assertFalse(relays.states[8])
+
+    def test_stop_during_on_and_off_preserves_saved_routine_through_restart(self):
+        for method in ("stop", "stop_group", "stop_all"):
+            for on in (False, True):
+                with self.subTest(method=method, on=on), patch("controller.random.randint", return_value=3):
+                    controller, relays, clock = self.make_controller()
+                    now = datetime(2026, 10, 26, 18)
+                    controller.tick(now)
+                    if on:
+                        clock[0] = 180
+                        now += timedelta(minutes=3)
+                        controller.tick(now)
+                    self.assertEqual(relays.states[8], on)
+                    if method == "stop":
+                        controller.stop(8, now)
+                    elif method == "stop_group":
+                        controller.stop_group(8, now)
+                    else:
+                        controller.stop_all(now)
+                    self.assertTrue(controller.zones[8].enabled)
+                    self.assertTrue(controller.zones[8].continuous_schedule)
+                    self.assertFalse(relays.states[8])
+                    restarted = Controller(controller.zones, relays, lambda: clock[0],
+                                           random_channels=frozenset({8}))
+                    clock[0] += 3600
+                    restarted.tick(now + timedelta(hours=1))
+                    self.assertFalse(relays.states[8])
+                    self.assertNotIn(8, restarted.runs)
+                    restarted.tick(datetime(2026, 10, 27, 18))
+                    clock[0] += 180
+                    restarted.tick(datetime(2026, 10, 27, 18, 3))
+                    self.assertTrue(relays.states[8])
+
+    def test_rain_pause_clears_random_wait_and_fault_requires_retry(self):
+        controller, relays, clock = self.make_controller()
+        now = datetime(2026, 10, 26, 18)
+        with patch("controller.random.randint", return_value=3):
+            controller.tick(now)
+            controller.set_rain_pause(True, now)
+            clock[0] = 600
+            controller.set_rain_pause(False, now + timedelta(minutes=10))
+            self.assertFalse(relays.states[8])
+            clock[0] += 180
+            controller.tick(now + timedelta(minutes=13))
+            self.assertTrue(relays.states[8])
+            with self.assertLogs(level="ERROR"):
+                controller.fail_station(8, OSError("offline"))
+            controller.tick(now + timedelta(minutes=20))
+            self.assertIn(8, controller.channel_faults)
 
 
 class ManualDurationTests(unittest.TestCase):
@@ -346,7 +469,7 @@ class PersistenceTests(unittest.TestCase):
                            continuous_reminder_minutes=30)
         save_zones(self.path, zones)
         self.assertEqual(load_zones(self.path), zones)
-        self.assertEqual(json.loads(self.path.read_text())["version"], 10)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 11)
 
     def test_invalid_save_preserves_file(self) -> None:
         zones = default_zones()
@@ -432,13 +555,14 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(zone.schedule, (tuple(row) + ("",) * 4,) * 7)
         self.assertEqual(self.path.read_text(), original)
         save_zones(self.path, zones)
-        self.assertEqual(json.loads(self.path.read_text())["version"], 10)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 11)
         self.assertEqual(load_zones(self.path), zones)
 
     def test_version_three_settings_migrate_with_unpaused_windows(self) -> None:
         data = encode_zones(default_zones())
         data["version"] = 3
         for zone in data["zones"]:
+            del zone["random_routine"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
             del zone["max_manual_minutes"]
@@ -455,6 +579,7 @@ class PersistenceTests(unittest.TestCase):
         data = encode_zones(default_zones())
         data["version"] = 4
         for zone in data["zones"]:
+            del zone["random_routine"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
             del zone["max_manual_minutes"]
@@ -471,6 +596,7 @@ class PersistenceTests(unittest.TestCase):
             data = encode_zones(default_zones(count))
             data["version"] = version
             for record in data["zones"]:
+                del record["random_routine"]
                 del record["continuous_schedule"]
                 del record["continuous_reminder_minutes"]
                 del record["max_manual_minutes"]
@@ -483,6 +609,7 @@ class PersistenceTests(unittest.TestCase):
         data = encode_zones(default_zones())
         data["version"] = 7
         for zone in data["zones"]:
+            del zone["random_routine"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
             del zone["max_manual_minutes"]
@@ -494,11 +621,21 @@ class PersistenceTests(unittest.TestCase):
         data = encode_zones(default_zones())
         data["version"] = 8
         for zone in data["zones"]:
+            del zone["random_routine"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
         self.path.parent.mkdir(exist_ok=True)
         self.path.write_text(json.dumps(data))
         self.assertTrue(all(zone.continuous_reminder_minutes is None for zone in load_zones(self.path)))
+
+    def test_version_ten_migrates_without_random_override(self) -> None:
+        data = encode_zones(default_zones(16))
+        data["version"] = 10
+        for zone in data["zones"]:
+            del zone["random_routine"]
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_text(json.dumps(data))
+        self.assertTrue(all(not zone.random_routine.enabled for zone in load_zones(self.path)))
 
 
 class ControllerTests(unittest.TestCase):

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from controller import default_zones, save_zones
+from controller import RandomRoutine, default_zones, load_zones, save_zones, encode_zones
 from phone_server import PhoneRequestHandler
 from service import Service
 from service_client import ServiceClient
@@ -52,6 +52,115 @@ class GroupIsolationTests(unittest.TestCase):
 
     def fault_plug(self, channel=8):
         self.offline.add("192.168.0.50" if channel == 8 else "192.168.0.51")
+
+    def test_expanded_appliances_are_independent_and_group_stop_includes_both_banks(self):
+        data = json.loads(mapping_path(self.config).read_text())
+        data["version"] = 2
+        data["plugs"].extend([
+            {"host": "192.168.0.60", "mac": "00:00:00:00:00:04"},
+            *([None] * 6),
+            {"host": "192.168.0.67", "mac": "00:00:00:00:00:05"},
+        ])
+        mapping_path(self.config).write_text(json.dumps(data))
+        expanded = Service(self.config, self.primary)
+        self.assertEqual(expanded.controller.channel_count, 24)
+        self.assertEqual(len(expanded.controller.zones), 24)
+        self.assertTrue(expanded.relay.plugs[7].off_peak)
+        self.assertFalse(any(zone.enabled for zone in expanded.controller.zones[16:]))
+        for channel in (0, 8, 16, 23):
+            expanded.controller.start_manual(channel, self.now)
+        self.assertTrue(self.primary.states[0])
+        self.assertTrue(self.states["192.168.0.60"])
+        self.assertTrue(self.states["192.168.0.67"])
+        expanded.dispatch({"command": "stop_appliances"})
+        self.assertTrue(self.primary.states[0])
+        self.assertFalse(self.states["192.168.0.50"])
+        self.assertFalse(self.states["192.168.0.60"])
+        self.assertFalse(self.states["192.168.0.67"])
+        self.assertEqual(set(expanded.controller.runs), {0})
+        public = PhoneRequestHandler._public_status(expanded.status())
+        self.assertEqual(len(public["channels"]), 24)
+        self.assertTrue(public["channels"][23]["available"])
+        self.assertFalse(public["channels"][17]["available"])
+
+    def test_expanded_backup_restores_new_slots_and_timetable(self):
+        import system_backup
+        from activity_history import ActivityHistory
+        from timetable_profiles import TimetableProfiles
+        data = json.loads(mapping_path(self.config).read_text())
+        data["version"] = 2
+        data["plugs"].extend([None] * 8)
+        mapping_path(self.config).write_text(json.dumps(data))
+        expanded = Service(self.config, self.primary)
+        expanded.dispatch({"command": "profile_save", "revision": expanded.revision,
+                           "name": "Third bank", "bank": 16})
+        password = "test backup password"
+        archive = expanded.dispatch({"command": "backup_export", "password": password})["archive"]
+        payload = system_backup.decrypt(archive, password)
+        self.assertEqual(len(payload["settings"]["zones"]), 24)
+        self.assertEqual(payload["mapping"]["plugs"][7], data["plugs"][7])
+        target = self.config.with_name("restored.json")
+        system_backup.install(target, payload, ActivityHistory(target))
+        self.assertEqual(len(load_zones(target)), 24)
+        self.assertEqual(json.loads(mapping_path(target).read_text()), data)
+        self.assertEqual(TimetableProfiles(target).status(load_zones(target), 16)["selected"], "Third bank")
+
+    def test_expanded_plug_fault_does_not_stop_garden_or_other_appliances(self):
+        data = json.loads(mapping_path(self.config).read_text())
+        data["version"] = 2
+        data["plugs"].extend([
+            {"host": "192.168.0.60", "mac": "00:00:00:00:00:04"},
+            *([None] * 7),
+        ])
+        mapping_path(self.config).write_text(json.dumps(data))
+        expanded = Service(self.config, self.primary)
+        expanded.controller.start_manual(0, self.now)
+        expanded.controller.start_manual(8, self.now)
+        self.offline.add("192.168.0.60")
+        with self.assertLogs(level="ERROR"):
+            expanded.controller.start_manual(16, self.now)
+        self.assertIn(16, expanded.controller.channel_faults)
+        self.assertEqual(set(expanded.controller.runs), {0, 8})
+        self.assertTrue(self.primary.states[0])
+        self.assertTrue(self.states["192.168.0.50"])
+
+    def test_random_stop_is_saved_and_survives_service_restart(self):
+        now = datetime(2026, 10, 26, 19)
+        zones = list(self.controller.zones)
+        zones[8] = replace(zones[8], enabled=True, continuous_schedule=True,
+                           random_routine=RandomRoutine(enabled=True))
+        with patch("service.datetime") as wall_clock:
+            wall_clock.now.return_value = now
+            self.service.dispatch({"command": "save", "revision": self.service.revision,
+                                   "settings": encode_zones(zones)})
+            self.service.dispatch({"command": "stop_appliances"})
+        self.assertEqual(load_zones(self.config)[8].random_routine.stopped_window, "2026-10-26")
+        self.assertTrue(load_zones(self.config)[8].enabled)
+        restarted = Service(self.config, self.primary)
+        restarted.controller.tick(now + timedelta(hours=2))
+        self.assertNotIn(8, restarted.controller.runs)
+        self.assertFalse(self.states["192.168.0.50"])
+
+    def test_random_mode_rejects_unassigned_and_hot_water_plugs(self):
+        for channel in (10, 15):
+            with self.subTest(channel=channel):
+                zones = list(self.controller.zones)
+                zones[channel] = replace(zones[channel], random_routine=RandomRoutine(enabled=True))
+                with self.assertRaisesRegex(ValueError, "assigned non-hot-water"):
+                    self.service.dispatch({"command": "save", "revision": self.service.revision,
+                                           "settings": encode_zones(zones)})
+
+    def test_ineligible_random_mode_is_faulted_after_restart_until_disabled(self):
+        zones = list(self.controller.zones)
+        zones[15] = replace(zones[15], random_routine=RandomRoutine(enabled=True))
+        save_zones(self.config, zones)
+        with self.assertLogs(level="ERROR"):
+            restarted = Service(self.config, self.primary)
+        with self.assertRaisesRegex(ValueError, "Disable random mode"):
+            restarted.controller.retry_station(15, self.now)
+        zones[15] = replace(zones[15], random_routine=RandomRoutine())
+        restarted.dispatch({"command": "save", "revision": restarted.revision, "settings": encode_zones(zones)})
+        self.assertFalse(restarted.controller.zones[15].random_routine.enabled)
 
     def test_startup_offline_appliance_does_not_prevent_garden_or_other_appliances(self):
         self.fault_plug()

@@ -34,6 +34,54 @@ def service_status() -> dict[str, object]:
 
 
 class PhoneServerTests(unittest.TestCase):
+    def test_phone_controls_and_status_support_station_24(self):
+        cookie, csrf = self.login()
+        data = service_status()
+        data.update({"settings": encode_zones(default_zones(24)), "channel_count": 24,
+                     "available_channels": list(range(8)) + [23]})
+        self.mock_exchange.return_value = data
+        code, result, _ = self.request("GET", "/api/status", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(result["status"]["channels"]), 24)
+        self.assertTrue(result["status"]["channels"][23]["available"])
+        self.mock_exchange.reset_mock()
+        code, _, _ = self.request("POST", "/api/command",
+                                  {"action": "stop", "channel": 23}, cookie, csrf)
+        self.assertEqual(code, 200)
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "stop", "channel": 23})
+
+    def test_random_routine_requires_auth_revision_and_eligible_plug(self):
+        from controller import decode_zones
+        body = {"channel": 8, "enabled": True, "start": "18:00", "stop": "04:00",
+                "minimum_minutes": 3, "maximum_minutes": 15, "revision": "revision-1"}
+        self.assertEqual(self.request("POST", "/api/random-routine", body)[0], 401)
+        cookie, csrf = self.login()
+        current = service_status()
+        current.update({"settings": encode_zones(default_zones(16)), "channel_count": 16,
+                        "random_routine_supported": True,
+                        "tapo": [{"channel": 8, "assigned": True, "off_peak": False},
+                                 {"channel": 15, "assigned": True, "off_peak": True}]})
+        self.mock_exchange.return_value = current
+        self.assertEqual(self.request("POST", "/api/random-routine", body, cookie)[0], 403)
+        for invalid in ({"channel": 15}, {"channel": 9}, {"enabled": "true"},
+                        {"start": "04:00"}, {"minimum_minutes": 16}, {"revision": "stale"}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("POST", "/api/random-routine",
+                                              {**body, **invalid}, cookie, csrf)[0], 400)
+        self.mock_exchange.reset_mock()
+        self.assertEqual(self.request("POST", "/api/random-routine", body, cookie, csrf)[0], 200)
+        request = self.mock_exchange.call_args.args[1]
+        saved = decode_zones(request["settings"])
+        self.assertTrue(saved[8].random_routine.enabled)
+        self.assertEqual(saved[8].random_routine.start, "18:00")
+        self.assertEqual(saved[:8], default_zones(16)[:8])
+        current["settings"] = encode_zones(saved)
+        current["tapo"] = [{"channel": 8, "assigned": False}]
+        self.assertEqual(self.request("POST", "/api/random-routine",
+                                      {**body, "enabled": False}, cookie, csrf)[0], 200)
+        saved = decode_zones(self.mock_exchange.call_args.args[1]["settings"])
+        self.assertFalse(saved[8].random_routine.enabled)
+
     def test_electricity_rate_requires_auth_csrf_valid_rate_and_expected_value(self):
         body = {"channel": 15, "rate": "30.125", "expected_rate": None}
         self.assertEqual(self.request("POST", "/api/tapo-rate", body)[0], 401)
@@ -131,7 +179,7 @@ class PhoneServerTests(unittest.TestCase):
             self.socket_path, {"command": "tapo_timeline", "channel": 8, "hours": 24},
         )
         self.mock_exchange.reset_mock()
-        for query in ("channel=7", "channel=16", "channel=8&channel=9", "channel=bad", "channel=8&extra=1", "channel=8&hours=7", "channel=8&hours=6&hours=168"):
+        for query in ("channel=7", "channel=24", "channel=8&channel=9", "channel=bad", "channel=8&extra=1", "channel=8&hours=7", "channel=8&hours=6&hours=168"):
             self.assertEqual(self.request("GET", "/api/tapo-timeline?" + query, cookie=cookie)[0], 503)
         self.mock_exchange.assert_not_called()
         for hours in (6, 24, 168):
@@ -358,6 +406,8 @@ class PhoneServerTests(unittest.TestCase):
         self.assertIn(b'id="tapo-recorded-details" class="hidden"', page)
         self.assertIn(b"Back to graphs", page)
         self.assertIn(b"every 5 minutes", page)
+        self.assertNotIn(b'id="group-health"', page)
+        self.assertIn(b'id="open-health"', page)
         self.mock_exchange.assert_not_called()
 
     def test_status_and_commands_require_login_and_csrf(self) -> None:

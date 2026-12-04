@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack, contextmanager
+import ctypes
+import faulthandler
+import fcntl
 import json
 import logging
 import math
+import os
 import queue
 import threading
 from dataclasses import dataclass
@@ -13,7 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, font as tkfont, messagebox, ttk
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 import customtkinter as ctk
 import system_backup
@@ -25,6 +30,7 @@ from controller import (
     MAX_MANUAL_MINUTES,
     WINDOW_COUNT,
     Controller,
+    RandomRoutine,
     Zone,
     copy_day_times,
     decode_zones,
@@ -57,6 +63,42 @@ WINDOW_COLORS = (
     ("#49402e", "#87734e"),
     ("#40344c", "#78618b"),
 )
+
+
+class DesktopButton(ctk.CTkButton):
+    _hover_active = False
+
+    def configure(self, require_redraw: bool = False, **kwargs: object) -> None:
+        changed = {key: value for key, value in kwargs.items() if value != self.cget(key)}
+        if require_redraw or changed:
+            super().configure(require_redraw=require_redraw, **changed)
+
+    def _on_enter(self, event: tk.Event | None = None) -> None:
+        if self._hover_active or not self._hover or self._state != "normal":
+            return
+        self._hover_active = True
+        super()._on_enter(event)
+
+    def _on_leave(self, event: tk.Event | None = None) -> None:
+        if event is not None:
+            # Canvas/text crossings are still inside the same composite button.
+            widget = self.winfo_containing(event.x_root, event.y_root)
+            while widget is not None:
+                if widget is self:
+                    return
+                widget = widget.master
+        self._click_animation_running = False
+        if self._hover_active:
+            self._hover_active = False
+            super()._on_leave(event)
+
+    def _draw(self, no_color_updates: bool = False) -> None:
+        super()._draw(no_color_updates)
+        if self._hover_active:
+            if self._hover and self._state == "normal":
+                super()._on_enter()
+            else:
+                self._hover_active = False
 
 
 def display_time(value: str) -> str:
@@ -120,6 +162,12 @@ class ZoneFields:
     max_manual_minutes: tk.StringVar
     continuous_reminder_minutes: tk.StringVar
     continuous_schedule: tk.BooleanVar
+    random_enabled: tk.BooleanVar
+    random_start: tk.StringVar
+    random_stop: tk.StringVar
+    random_minimum: tk.StringVar
+    random_maximum: tk.StringVar
+    random_stopped_window: str | None
 
     def manual_maximum(self) -> int | None:
         maximum = self.max_manual_minutes.get().strip()
@@ -134,6 +182,10 @@ class ZoneFields:
         reminder = self.continuous_reminder_minutes.get().strip()
         if reminder and (not reminder.isascii() or not reminder.isdecimal() or len(reminder) > 4):
             raise ValueError("Continuous reminder must be blank or 1 to 1440 minutes.")
+        minimum = self.random_minimum.get().strip()
+        maximum = self.random_maximum.get().strip()
+        if not minimum.isascii() or not minimum.isdecimal() or not maximum.isascii() or not maximum.isdecimal():
+            raise ValueError("Random duration range must contain whole minutes.")
         return Zone(
             self.name.get().strip(),
             self.enabled.get(),
@@ -147,6 +199,9 @@ class ZoneFields:
             self.manual_maximum(),
             int(reminder) if reminder else None,
             self.continuous_schedule.get(),
+            RandomRoutine(self.random_enabled.get(), display_time(self.random_start.get().strip()),
+                          display_time(self.random_stop.get().strip()), int(minimum), int(maximum),
+                          self.random_stopped_window),
         )
 
 
@@ -232,6 +287,12 @@ class SprinklerApp(ctk.CTk):
                 tk.StringVar(self, str(zone.max_manual_minutes) if zone.max_manual_minutes else ""),
                 tk.StringVar(self, str(zone.continuous_reminder_minutes) if zone.continuous_reminder_minutes else ""),
                 tk.BooleanVar(self, zone.continuous_schedule),
+                tk.BooleanVar(self, zone.random_routine.enabled),
+                tk.StringVar(self, zone.random_routine.start),
+                tk.StringVar(self, zone.random_routine.stop),
+                tk.StringVar(self, str(zone.random_routine.minimum_minutes)),
+                tk.StringVar(self, str(zone.random_routine.maximum_minutes)),
+                zone.random_routine.stopped_window,
             )
             for zone in zones
         ]
@@ -246,6 +307,8 @@ class SprinklerApp(ctk.CTk):
                 fields.max_manual_minutes,
                 fields.continuous_reminder_minutes,
                 fields.continuous_schedule,
+                fields.random_enabled, fields.random_start, fields.random_stop,
+                fields.random_minimum, fields.random_maximum,
                 *(time for day in fields.schedule for time in day),
                 *fields.paused_windows,
             ):
@@ -264,7 +327,7 @@ class SprinklerApp(ctk.CTk):
         header = ctk.CTkFrame(self, fg_color="#172638", corner_radius=0)
         header.grid(row=0, column=0, columnspan=2, sticky="ew")
         ctk.CTkLabel(
-            header, text="16 Station Relay Controller", font=("", 20, "bold")
+            header, text=f"{self.controller.channel_count} Station Relay Controller", font=("", 20, "bold")
         ).pack(side="left", padx=20, pady=8)
         self.connection_label = ctk.CTkLabel(
             header,
@@ -272,7 +335,7 @@ class SprinklerApp(ctk.CTk):
             text_color="#ffcb70",
         )
         self.connection_label.pack(side="right", padx=(12, 24))
-        self.connection_button = ctk.CTkButton(
+        self.connection_button = DesktopButton(
             header,
             text="Read Relay Status",
             command=self.read_relay_status,
@@ -291,7 +354,8 @@ class SprinklerApp(ctk.CTk):
         self.rain_pause_exempt_buttons: list[ctk.CTkButton] = []
         self.pump_exempt_buttons: list[ctk.CTkButton] = []
         self.board_selector = ctk.CTkSegmentedButton(
-            sidebar, values=["Channels 1-8", "Channels 9-16"],
+            sidebar, values=["Channels 1-8", "Channels 9-16"]
+            + (["Channels 17-24"] if self.controller.channel_count == 24 else []),
             command=self.show_board,
         )
         self.board_selector.grid(row=1, column=0, columnspan=4, padx=8, pady=4)
@@ -305,7 +369,7 @@ class SprinklerApp(ctk.CTk):
                 font=("", 22, "bold"),
             )
             dot.grid(row=channel % 8 + 2, column=0, padx=(12, 0))
-            exempt_button = ctk.CTkButton(
+            exempt_button = DesktopButton(
                 sidebar,
                 text="R",
                 width=28,
@@ -316,13 +380,13 @@ class SprinklerApp(ctk.CTk):
                 command=lambda index=channel: self.toggle_rain_pause_exemption(index),
             )
             exempt_button.grid(row=channel % 8 + 2, column=1, padx=(2, 2), pady=3)
-            pump_button = ctk.CTkButton(
+            pump_button = DesktopButton(
                 sidebar, text="P", width=28, height=30,
                 fg_color="transparent", hover_color="#35465a", text_color=GREY,
                 command=lambda index=channel: self.toggle_pump_exemption(index),
             )
             pump_button.grid(row=channel % 8 + 2, column=2, padx=2, pady=3)
-            button = ctk.CTkButton(
+            button = DesktopButton(
                 sidebar,
                 text="",
                 anchor="w",
@@ -375,19 +439,19 @@ class SprinklerApp(ctk.CTk):
         self.status.grid(row=0, column=1, sticky="ew")
         overview_controls = ctk.CTkFrame(panel, fg_color="transparent")
         overview_controls.grid(row=1, column=0, sticky="ew", pady=(0, 4))
-        self.overview_button = ctk.CTkButton(
+        self.overview_button = DesktopButton(
             overview_controls, text="Daily Schedule", command=self.show_overview, width=150,
         )
         self.overview_button.pack(side="left", padx=(0, 8))
-        self.weekly_button = ctk.CTkButton(
+        self.weekly_button = DesktopButton(
             overview_controls, text="Weekly Overview", command=self.show_weekly_overview, width=150,
         )
         self.weekly_button.pack(side="left")
-        self.profiles_button = ctk.CTkButton(
+        self.profiles_button = DesktopButton(
             overview_controls, text="Timetables", command=self.show_profiles, width=150,
         )
         self.profiles_button.pack(side="left", padx=(8, 0))
-        self.running_button = ctk.CTkButton(
+        self.running_button = DesktopButton(
             overview_controls, text="Running: 0", command=self.show_running, width=125,
         )
         self.running_button.pack(side="left", padx=(8, 0))
@@ -402,7 +466,7 @@ class SprinklerApp(ctk.CTk):
         actions.grid_columnconfigure(2, weight=1)
         self.manual_duration = tk.StringVar(self, "10 min")
         self.custom_duration = tk.StringVar(self, "")
-        self.manual_button = ctk.CTkButton(
+        self.manual_button = DesktopButton(
             actions, text="RUN ZONE", height=36, command=self.manual
         )
         self.manual_button.grid(row=0, column=2, sticky="ew")
@@ -426,40 +490,40 @@ class SprinklerApp(ctk.CTk):
         footer.grid_columnconfigure(0, weight=1)
         self.system_status = ctk.CTkLabel(footer, text="System: Ready", anchor="w")
         self.system_status.grid(row=0, column=0, sticky="ew", padx=20, pady=8)
-        self.history_button = ctk.CTkButton(
+        self.history_button = DesktopButton(
             footer, text="Activity", command=self.show_history, width=90,
         )
         self.history_button.grid(row=0, column=1, padx=4)
         detail_controls = ctk.CTkFrame(footer, fg_color="transparent")
         detail_controls.grid(row=2, column=0, columnspan=5, pady=(0, 8))
-        self.tapo_button = ctk.CTkButton(
+        self.tapo_button = DesktopButton(
             detail_controls, text="Show Tapo Details", command=self.show_tapo_details, width=140,
         )
         self.tapo_button.pack(side="left", padx=6)
-        ctk.CTkButton(detail_controls, text="System health", command=self.show_system_health,
+        DesktopButton(detail_controls, text="System health", command=self.show_system_health,
                       width=120).pack(side="left", padx=6)
-        self.backup_button = ctk.CTkButton(
+        self.backup_button = DesktopButton(
             footer, text="Backup", command=self.show_backup, width=80,
         )
         self.backup_button.grid(row=0, column=4, padx=(0, 8))
-        self.stop_all_button = ctk.CTkButton(
+        self.stop_all_button = DesktopButton(
             footer, text="STOP EVERYTHING", fg_color=RED, hover_color="#92313c",
             command=self.stop_all, width=120,
         )
         self.stop_all_button.grid(row=0, column=2, padx=10)
         group_controls = ctk.CTkFrame(footer, fg_color="transparent")
         group_controls.grid(row=3, column=0, columnspan=5, pady=(0, 8))
-        self.stop_garden_button = ctk.CTkButton(
+        self.stop_garden_button = DesktopButton(
             group_controls, text="Stop Garden (1-8)", command=lambda: self.stop_group(0),
             fg_color=RED, hover_color="#92313c",
         )
         self.stop_garden_button.pack(side="left", padx=8)
-        self.stop_appliances_button = ctk.CTkButton(
-            group_controls, text="Stop Appliances (9-16)", command=lambda: self.stop_group(8),
+        self.stop_appliances_button = DesktopButton(
+            group_controls, text=f"Stop Appliances (9-{self.controller.channel_count})", command=lambda: self.stop_group(8),
             fg_color=RED, hover_color="#92313c",
         )
         self.stop_appliances_button.pack(side="left", padx=8)
-        self.save_button = ctk.CTkButton(
+        self.save_button = DesktopButton(
             footer, text="Save Settings", command=self.save, width=150
         )
         self.save_button.grid(row=0, column=3, padx=(10, 24))
@@ -483,9 +547,9 @@ class SprinklerApp(ctk.CTk):
             + system_backup.PASSWORD_HELP,
             justify="left", wraplength=590,
         ).pack(padx=16, pady=16)
-        ctk.CTkButton(window, text="Export full backup", command=self.export_backup).pack(pady=5)
-        ctk.CTkButton(window, text="Restore full backup", command=self.restore_backup).pack(pady=5)
-        ctk.CTkButton(window, text="Resume operation after restore", command=self.resume_operation).pack(pady=5)
+        DesktopButton(window, text="Export full backup", command=self.export_backup).pack(pady=5)
+        DesktopButton(window, text="Restore full backup", command=self.restore_backup).pack(pady=5)
+        DesktopButton(window, text="Resume operation after restore", command=self.resume_operation).pack(pady=5)
 
     def _backup_password(self, confirm: bool) -> str | None:
         window = ctk.CTkToplevel(self)
@@ -527,8 +591,8 @@ class SprinklerApp(ctk.CTk):
             result = value
             window.destroy()
 
-        ctk.CTkButton(window, text="Continue", command=accept).pack(pady=4)
-        ctk.CTkButton(window, text="Cancel", command=window.destroy, fg_color="#35465a").pack(pady=4)
+        DesktopButton(window, text="Continue", command=accept).pack(pady=4)
+        DesktopButton(window, text="Cancel", command=window.destroy, fg_color="#35465a").pack(pady=4)
         window.bind("<Return>", lambda _event: accept())
         window.bind("<Escape>", lambda _event: window.destroy())
         window.wait_visibility()
@@ -693,7 +757,7 @@ class SprinklerApp(ctk.CTk):
             threading.Thread(target=fetch, daemon=True).start()
             receive()
 
-        button = ctk.CTkButton(window, text="Refresh health", command=refresh)
+        button = DesktopButton(window, text="Refresh health", command=refresh)
         button.grid(row=1, column=0, pady=8)
         refresh()
 
@@ -794,7 +858,7 @@ class SprinklerApp(ctk.CTk):
             button.configure(state="disabled" if details["reading"] else "normal")
             poll_timer = window.after(750 if details["reading"] else 15000, load)
 
-        button = ctk.CTkButton(window, text="Refresh", command=lambda: load(True))
+        button = DesktopButton(window, text="Refresh", command=lambda: load(True))
         button.grid(row=3, column=0, pady=10)
         def open_graph(_event=None) -> None:
             selected = table.selection()
@@ -985,7 +1049,7 @@ class SprinklerApp(ctk.CTk):
             threading.Thread(target=save, daemon=True).start()
             window.after(100, finish)
 
-        rate_button = ctk.CTkButton(controls, text="Electricity rate", command=edit_rate, state="disabled")
+        rate_button = DesktopButton(controls, text="Electricity rate", command=edit_rate, state="disabled")
         rate_button.grid(row=0, column=3, padx=6)
 
         def graph_time(stamp: datetime) -> str:
@@ -1250,7 +1314,8 @@ class SprinklerApp(ctk.CTk):
                             interruption_list.insert("end", f"{kind} {start_text} {first:%d/%m} "
                                                      f"{graph_time(first)}  →  {returned}\n")
                         if not interruptions:
-                            interruption_list.insert("end", "No missing or zero-voltage periods in this range.")
+                            interruption_list.insert(
+                                "end", "No missing or zero-voltage periods longer than 10 minutes in this range.")
                         interruption_list.configure(state="disabled")
                 else:
                     observation_band.grid_remove()
@@ -1349,9 +1414,9 @@ class SprinklerApp(ctk.CTk):
         canvas.bind("<Configure>", draw)
         for sample_canvas in sample_canvases.values():
             sample_canvas.bind("<Configure>", draw)
-        button = ctk.CTkButton(controls, text="Refresh history", command=refresh)
+        button = DesktopButton(controls, text="Refresh history", command=refresh)
         button.grid(row=0, column=0, padx=6)
-        details_button = ctk.CTkButton(controls, text="Recorded periods & details",
+        details_button = DesktopButton(controls, text="Recorded periods & details",
                                      command=show_details, state="disabled", width=220)
         details_button.grid(row=0, column=1, padx=6)
         refresh()
@@ -1417,11 +1482,11 @@ class SprinklerApp(ctk.CTk):
             newer.configure(state="normal" if offset else "disabled")
             older.configure(state="normal" if offset + page["page_size"] < page["total"] else "disabled")
 
-        newer = ctk.CTkButton(controls, text="Newer", command=lambda: load(max(0, offset - 25)))
+        newer = DesktopButton(controls, text="Newer", command=lambda: load(max(0, offset - 25)))
         newer.pack(side="left", padx=(0, 8))
-        older = ctk.CTkButton(controls, text="Older", command=lambda: load(offset + 25))
+        older = DesktopButton(controls, text="Older", command=lambda: load(offset + 25))
         older.pack(side="left", padx=(0, 8))
-        ctk.CTkButton(controls, text="Refresh", command=lambda: load(0)).pack(side="left")
+        DesktopButton(controls, text="Refresh", command=lambda: load(0)).pack(side="left")
         load(0)
 
     def overview_snapshot(self) -> tuple[list[Zone], int | None, bool, bool, bool, int]:
@@ -1429,11 +1494,14 @@ class SprinklerApp(ctk.CTk):
             [fields.read() for fields in self.fields[:self.controller.channel_count]],
             self.controller.master_channel,
             self.dirty, self.controller.rain_paused, self.faulted,
-            8 if self.board_selector.get() == "Channels 9-16" else 0,
+            self._selected_bank(),
         )
 
+    def _selected_bank(self) -> int:
+        return {"Channels 1-8": 0, "Channels 9-16": 8, "Channels 17-24": 16}[self.board_selector.get()]
+
     def timetable_status(self) -> dict:
-        bank = 8 if self.board_selector.get() == "Channels 9-16" else 0
+        bank = self._selected_bank()
         if bank >= self.controller.channel_count:
             return {"names": [], "selected": "", "modified": False}
         if isinstance(self.controller, ServiceClient):
@@ -1446,8 +1514,8 @@ class SprinklerApp(ctk.CTk):
         if self.dirty and status["selected"]:
             try:
                 modified = (
-                    timetable([fields.read() for fields in self.fields[bank:bank + 8]])
-                    != timetable(self.controller.zones[bank:bank + 8])
+                    timetable([fields.read() for fields in self.fields[bank:bank + 8]], bank)
+                    != timetable(self.controller.zones[bank:bank + 8], bank)
                 )
             except ValueError:
                 modified = True
@@ -1507,8 +1575,8 @@ class SprinklerApp(ctk.CTk):
             if self.load_profile(choice.get()):
                 refresh()
 
-        ctk.CTkButton(window, text="Save current as...", command=save_as).pack(pady=4)
-        ctk.CTkButton(window, text="Load selected timetable", command=load).pack(pady=4)
+        DesktopButton(window, text="Save current as...", command=save_as).pack(pady=4)
+        DesktopButton(window, text="Load selected timetable", command=load).pack(pady=4)
         self.profile_refresh = refresh
         refresh()
 
@@ -1526,14 +1594,14 @@ class SprinklerApp(ctk.CTk):
             text = f"Timetable: {display}"
             if status["modified"]:
                 text += " (modified)"
-        bank = 8 if self.board_selector.get() == "Channels 9-16" else 0
+        bank = self._selected_bank()
         self.profiles_button.configure(
             text=text, state="disabled" if self.faulted or bank >= self.controller.channel_count else "normal",
         )
         return status
 
     def save_profile(self, name: str) -> bool:
-        bank = 8 if self.board_selector.get() == "Channels 9-16" else 0
+        bank = self._selected_bank()
         try:
             name = profile_name(name)
             if name == RECOVERY_PROFILE:
@@ -1565,7 +1633,7 @@ class SprinklerApp(ctk.CTk):
         return True
 
     def load_profile(self, name: str) -> bool:
-        bank = 8 if self.board_selector.get() == "Channels 9-16" else 0
+        bank = self._selected_bank()
         if not messagebox.askyesno(
             "Load timetable?",
             f'Load "{name}" for channels {bank + 1}-{bank + 8} only?\n'
@@ -1640,7 +1708,7 @@ class SprinklerApp(ctk.CTk):
         variable.set(not variable.get())
 
     def show_board(self, board: str) -> None:
-        first = 8 if board == "Channels 9-16" else 0
+        first = {"Channels 1-8": 0, "Channels 9-16": 8, "Channels 17-24": 16}[board]
         self.board_selector.set(board)
         if first < self.controller.channel_count and not first <= self.selected < first + 8:
             self.select_zone(first)
@@ -1671,7 +1739,7 @@ class SprinklerApp(ctk.CTk):
     def select_zone(self, channel: int) -> None:
         if channel >= self.controller.channel_count:
             return
-        board = "Channels 1-8" if channel < 8 else "Channels 9-16"
+        board = ("Channels 1-8", "Channels 9-16", "Channels 17-24")[channel // 8]
         self.selected = channel
         self.board_selector.set(board)
         self.show_board(board)
@@ -1683,6 +1751,7 @@ class SprinklerApp(ctk.CTk):
         self.appliance_all_day_var: tk.BooleanVar | None = None
         self.appliance_all_day_switch: ctk.CTkSwitch | None = None
         self.appliance_all_day_help: ctk.CTkLabel | None = None
+        self.random_stop_button: ctk.CTkButton | None = None
         self.window_pause_buttons = []
         self.schedule_entries: dict[tuple[int, int], ctk.CTkEntry] = {}
         if channel == self.controller.master_channel:
@@ -1770,6 +1839,7 @@ class SprinklerApp(ctk.CTk):
             text_color=GREY, anchor="w", wraplength=650,
         )
         self.reminder_help.grid(row=8, column=0, sticky="ew")
+        plug = None
         if isinstance(self.controller, ServiceClient) and self.controller.tapo is not None and channel >= 8:
             plug = next(item for item in self.controller.tapo if item["channel"] == channel)
             details = (
@@ -1784,6 +1854,33 @@ class SprinklerApp(ctk.CTk):
                 "on this computer to connect a plug. Keep its LAN IP reserved in your router.",
                 text_color=GREY, anchor="w", justify="left", wraplength=650,
             ).grid(row=10, column=0, sticky="ew")
+        eligible_random = plug is not None and plug["assigned"] and not plug.get("off_peak")
+        if eligible_random or self.controller.zones[channel].random_routine.enabled:
+            ctk.CTkSwitch(options, text="Random routine (overrides saved routine)",
+                          variable=fields.random_enabled,
+                          state="normal" if not isinstance(self.controller, ServiceClient)
+                          or self.controller.random_routine_supported else "disabled").grid(
+                              row=11, column=0, sticky="w", pady=(8, 0))
+            random_row = ctk.CTkFrame(options, fg_color="transparent")
+            random_row.grid(row=12, column=0, sticky="w")
+            for label, variable, width in (
+                ("From", fields.random_start, 70), ("to", fields.random_stop, 70),
+                ("ON/OFF minutes", fields.random_minimum, 55), ("to", fields.random_maximum, 55),
+            ):
+                ctk.CTkLabel(random_row, text=label).pack(side="left", padx=(0, 4))
+                ctk.CTkEntry(random_row, textvariable=variable, width=width).pack(side="left", padx=(0, 8))
+            ctk.CTkLabel(
+                options, text=("Daily. STOP suppresses this window through restart. Manual Run, Rain Pause "
+                               "and fault protection remain active. Switching off restores the saved routine."
+                               if eligible_random else "This plug is no longer eligible. Disable random mode."),
+                text_color=GREY, anchor="w", justify="left", wraplength=650,
+            ).grid(row=13, column=0, sticky="ew")
+            if eligible_random:
+                self.random_stop_button = DesktopButton(
+                    options, text="STOP random window", command=self.stop_random_window,
+                    fg_color=RED, hover_color="#92313c",
+                )
+                self.random_stop_button.grid(row=14, column=0, sticky="w")
         ctk.CTkLabel(self.editor, text="DAILY SCHEDULE - UP TO FOUR WINDOWS", anchor="w").grid(
             row=3, column=0, columnspan=2, padx=12, pady=(6, 0), sticky="ew"
         )
@@ -1823,7 +1920,7 @@ class SprinklerApp(ctk.CTk):
             command=lambda _day: self._update_schedule_view(),
         )
         self.schedule_day_menu.pack(side="left", padx=(0, 12))
-        self.schedule_view_button = ctk.CTkButton(
+        self.schedule_view_button = DesktopButton(
             copy_controls, text="See week view", width=140,
             command=self._toggle_schedule_view,
         )
@@ -1873,7 +1970,7 @@ class SprinklerApp(ctk.CTk):
                 times, text=f"Start {window + 1}", width=60, height=18, font=("", 11),
                 fg_color=background, corner_radius=5,
             ).grid(row=0, column=start_column, padx=4, pady=(0, 0), sticky="ew")
-            pause_button = ctk.CTkButton(
+            pause_button = DesktopButton(
                 times, text="Not Paused", width=60, height=20, font=("", 10),
                 command=lambda index=window: self._toggle_window_pause(index),
             )
@@ -2033,7 +2130,8 @@ class SprinklerApp(ctk.CTk):
             self.schedule_view_button.configure(state=schedule_state)
             self.copy_day_button.configure(state=schedule_state)
             for entry in self.schedule_entries.values():
-                entry.configure(state=schedule_state)
+                if entry.cget("state") != schedule_state:
+                    entry.configure(state=schedule_state)
         for button, variable in zip(
             self.window_pause_buttons, self.fields[self.selected].paused_windows
         ):
@@ -2081,10 +2179,10 @@ class SprinklerApp(ctk.CTk):
             slot = field_index // 2
             _, border = WINDOW_COLORS[slot]
             is_conflicting = (day_index, slot) in conflicting
-            entry.configure(
-                border_color="#ff5555" if is_conflicting else border,
-                border_width=2 if is_conflicting else 1,
-            )
+            color = "#ff5555" if is_conflicting else border
+            width = 2 if is_conflicting else 1
+            if entry.cget("border_color") != color or entry.cget("border_width") != width:
+                entry.configure(border_color=color, border_width=width)
 
     def _overlap_stop_clicked(self, day: int, window: int) -> None:
         row = tuple(variable.get().strip() for variable in self.fields[self.selected].schedule[day])
@@ -2312,7 +2410,9 @@ class SprinklerApp(ctk.CTk):
             text = "UNASSIGNED TAPO PLUG / output unavailable\nSchedules blocked until a device is assigned."
         elif not master_selected:
             next_start = next_scheduled_start(self.controller.zones[self.selected], now)
-            next_text = ("24/7 routine (no daily start/stop)"
+            next_text = ("Random ON/OFF within configured window"
+                         if self.controller.zones[self.selected].random_routine.enabled
+                         else "24/7 routine (no daily start/stop)"
                          if self.controller.zones[self.selected].continuous_schedule
                          else next_start.strftime("%a %d %b %H:%M") if next_start else "none")
             text += "\nNext scheduled start: " + next_text
@@ -2351,6 +2451,11 @@ class SprinklerApp(ctk.CTk):
                 and not selected_fault and not self.controller.zones[self.selected].rain_pause_exempt)
             else "normal",
         )
+        if self.random_stop_button is not None:
+            self.random_stop_button.configure(
+                state="normal" if not self.faulted and not operation_held and available
+                and self.controller.zones[self.selected].random_routine.enabled else "disabled",
+            )
         duration_disabled = self.faulted or selected_fault or operation_held or master_selected or run is not None or not available
         choices = ["10 min", "30 min", "1 hour", "Custom"]
         if (
@@ -2426,8 +2531,8 @@ class SprinklerApp(ctk.CTk):
         self.rain_pause_switch.configure(state="disabled" if self.faulted else "normal")
         supported = not isinstance(self.controller, ServiceClient) or self.controller.group_controls_supported
         self.stop_garden_button.configure(state="normal" if supported else "disabled")
-        self.stop_appliances_button.configure(state="normal" if supported and self.controller.channel_count == 16 else "disabled")
-        if supported and self.controller.channel_count == 16 and not self.faulted:
+        self.stop_appliances_button.configure(state="normal" if supported and self.controller.channel_count >= 16 else "disabled")
+        if supported and self.controller.channel_count >= 16 and not self.faulted:
             health = ("Garden: FAULT (check hardware/restart)" if self.controller.garden_fault else "Garden: enabled")
             health += (" / Appliance faults: " + ", ".join(str(channel + 1) for channel in self.controller.channel_faults)
                        if self.controller.channel_faults else " / Appliances: enabled")
@@ -2498,7 +2603,7 @@ class SprinklerApp(ctk.CTk):
                 zones = [fields.read() for fields in self.fields]
             else:
                 zones = list(self.controller.zones)
-                if bank not in (0, 8) or bank + 8 > len(zones):
+                if bank not in (0, 8, 16) or bank + 8 > len(zones):
                     raise ValueError("This timetable group is not configured.")
                 zones[bank:bank + 8] = [fields.read() for fields in self.fields[bank:bank + 8]]
             if isinstance(self.controller, ServiceClient):
@@ -2525,6 +2630,16 @@ class SprinklerApp(ctk.CTk):
             self._schedule_autosave()
         self._refresh()
         return True
+
+    def stop_random_window(self) -> None:
+        try:
+            self.controller.stop(self.selected, datetime.now())
+            self._persist_continuous_stops((self.selected,))
+        except ValueError as exc:
+            messagebox.showerror("Cannot stop random window", str(exc), parent=self)
+        except (OSError, RuntimeError, ExceptionGroup) as exc:
+            self._fault("Cannot stop random window", exc)
+        self._refresh()
 
     def manual(self) -> None:
         try:
@@ -2617,7 +2732,7 @@ class SprinklerApp(ctk.CTk):
     def stop_group(self, bank: int) -> None:
         try:
             self.controller.stop_group(bank, datetime.now())
-            self._persist_continuous_stops(range(bank, bank + 8))
+            self._persist_continuous_stops(range(bank, 8 if bank == 0 else self.controller.channel_count))
         except ValueError as exc:
             messagebox.showerror("Group stop rejected", str(exc), parent=self)
         except (OSError, RuntimeError, ExceptionGroup) as exc:
@@ -2665,6 +2780,16 @@ class SprinklerApp(ctk.CTk):
                                 fields.enabled.set(zone.enabled)
                             if fields.continuous_schedule.get() != zone.continuous_schedule:
                                 fields.continuous_schedule.set(zone.continuous_schedule)
+                            routine = zone.random_routine
+                            for variable, value in (
+                                (fields.random_enabled, routine.enabled), (fields.random_start, routine.start),
+                                (fields.random_stop, routine.stop),
+                                (fields.random_minimum, str(routine.minimum_minutes)),
+                                (fields.random_maximum, str(routine.maximum_minutes)),
+                            ):
+                                if variable.get() != value:
+                                    variable.set(value)
+                            fields.random_stopped_window = routine.stopped_window
                             if fields.rain_pause_exempt.get() != zone.rain_pause_exempt:
                                 fields.rain_pause_exempt.set(zone.rain_pause_exempt)
                             if fields.pump_exempt.get() != zone.pump_exempt:
@@ -2721,35 +2846,122 @@ class SprinklerApp(ctk.CTk):
         self.destroy()
 
 
+def set_desktop_process_name() -> None:
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    prctl.restype = ctypes.c_int
+    if prctl(15, b"SprinklerApp", 0, 0, 0) != 0:  # Linux PR_SET_NAME
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+@contextmanager
+def desktop_instance() -> Iterator[None]:
+    # Keep the lock outside the service RuntimeDirectory, removed on service stop.
+    path = default_socket().parent.with_name("garden-sprinkler-desktop.lock")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+@contextmanager
+def desktop_hang_diagnostics(path: Path) -> Iterator[Callable[[], None]]:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size >= 1024 * 1024:
+        path.replace(path.with_suffix(".log.previous"))
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(descriptor, "a") as handle:
+        handle.write(f"\nDesktop started {datetime.now().astimezone().isoformat()} PID {os.getpid()}\n"
+                     "A timeout below means the desktop heartbeat was absent for 30 seconds.\n")
+        handle.flush()
+
+        def heartbeat() -> None:
+            faulthandler.dump_traceback_later(30, file=handle)
+
+        heartbeat()
+        logging.info("Desktop hang diagnostics: %s", path)
+        try:
+            yield heartbeat
+        finally:
+            faulthandler.cancel_dump_traceback_later()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", type=Path, default=default_socket(),
                         help="Local background service socket")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        set_desktop_process_name()
+    except OSError:
+        logging.exception("Cannot set desktop process name to SprinklerApp")
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("blue")
-    try:
-        backend = ServiceClient(args.socket.expanduser())
-    except (OSError, ValueError) as exc:
-        logging.error("Cannot connect to background controller: %s", exc)
-        root = ctk.CTk()
-        root.withdraw()
-        messagebox.showerror(
-            "Background service unavailable",
-            f"{exc}\n\nStart/check the service:\n"
-            "systemctl --user status garden-sprinkler.service\n\n"
-            "This app will not connect directly to the relay board.",
-            parent=root,
-        )
-        root.destroy()
-        raise SystemExit(1) from exc
-    app = SprinklerApp(DEFAULT_CONFIG, backend)
-    try:
-        app.mainloop()
-    finally:
-        if not app.controller.closed:
-            app.controller.close(datetime.now())
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(desktop_instance())
+        except OSError as exc:
+            duplicate = isinstance(exc, BlockingIOError)
+            if duplicate:
+                title = "Sprinkler app is already running"
+                text = (
+                    "Only one sprinkler desktop can run at a time.\n\n"
+                    "Use the existing window. If it is frozen, close that desktop "
+                    "process before reopening. The background controller runs independently."
+                )
+                logging.warning(title)
+            else:
+                title = "Cannot lock sprinkler desktop"
+                text = f"{exc}\n\nThe desktop cannot start safely without its single-instance lock."
+                logging.error("%s: %s", title, exc)
+            root = ctk.CTk()
+            root.withdraw()
+            try:
+                notify = messagebox.showinfo if duplicate else messagebox.showerror
+                notify(title, text, parent=root)
+            finally:
+                root.destroy()
+            raise SystemExit(0 if duplicate else 1) from exc
+        try:
+            heartbeat = stack.enter_context(desktop_hang_diagnostics(DEFAULT_CONFIG.with_name("desktop-hangs.log")))
+        except OSError as exc:
+            logging.error("Cannot start desktop hang diagnostics: %s", exc)
+            root = ctk.CTk()
+            root.withdraw()
+            try:
+                messagebox.showerror("Cannot start desktop hang diagnostics", str(exc), parent=root)
+            finally:
+                root.destroy()
+            raise SystemExit(1) from exc
+        try:
+            backend = ServiceClient(args.socket.expanduser())
+        except (OSError, ValueError) as exc:
+            logging.error("Cannot connect to background controller: %s", exc)
+            root = ctk.CTk()
+            root.withdraw()
+            messagebox.showerror(
+                "Background service unavailable",
+                f"{exc}\n\nStart/check the service:\n"
+                "systemctl --user status garden-sprinkler.service\n\n"
+                "This app will not connect directly to the relay board.",
+                parent=root,
+            )
+            root.destroy()
+            raise SystemExit(1) from exc
+        app = SprinklerApp(DEFAULT_CONFIG, backend)
+
+        def check_response() -> None:
+            heartbeat()
+            app.after(1000, check_response)
+
+        try:
+            check_response()
+            app.mainloop()
+        finally:
+            if not app.controller.closed:
+                app.controller.close(datetime.now())
 
 
 if __name__ == "__main__":

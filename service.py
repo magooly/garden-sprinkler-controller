@@ -68,10 +68,11 @@ class Service:
             config,
         )
         zones = load_zones(config)
-        if self.relay.channel_count == 16 and len(zones) == 8:
-            zones.extend(default_zones(16)[8:])
+        if self.relay.channel_count > len(zones):
+            previous_count = len(zones)
+            zones.extend(default_zones(self.relay.channel_count)[previous_count:])
             if isinstance(self.relay, TapoRelays):
-                for channel in range(8, 13):
+                for channel in range(max(previous_count, 8), min(self.relay.channel_count, 13)):
                     zones[channel] = replace(zones[channel], name=f"Tapo Plug {channel - 7}")
         self.timetables = TimetableProfiles(config)
         self.controller = Controller(
@@ -79,6 +80,10 @@ class Service:
             channel_count=self.relay.channel_count,
             activity=self.history.record,
             available_channels=self.relay.available_channels if isinstance(self.relay, TapoRelays) else None,
+            random_channels=frozenset(
+                index + 8 for index, plug in enumerate(self.relay.plugs)
+                if plug is not None and not plug.off_peak
+            ) if isinstance(self.relay, TapoRelays) else frozenset(),
         )
         self.revision = uuid.uuid4().hex
         self.controller.operation_held = restore_held
@@ -124,6 +129,7 @@ class Service:
             "history_filters_supported": True,
             "continuous_reminders_supported": True,
             "continuous_schedule_supported": True,
+            "random_routine_supported": True,
             "history_warning": self.history.error,
             "next_starts": [
                 (start.isoformat(timespec="minutes") if start else None)
@@ -242,7 +248,7 @@ class Service:
             hours = request.get("hours", 24)
             if type(hours) is not int or hours not in (6, 24, 168):
                 raise ValueError("Choose 6, 24 or 168 hours of history.")
-            if type(channel) is not int or channel not in range(8, 16):
+            if type(channel) is not int or channel not in range(8, self.controller.channel_count):
                 raise ValueError("Choose an assigned Tapo channel.")
             if not isinstance(self.relay, TapoRelays):
                 raise ValueError("This Tapo channel is unassigned.")
@@ -341,6 +347,9 @@ class Service:
                 )
                 if len(zones) != len(self.controller.zones):
                     raise ValueError("Zone count changed; reopen the desktop before editing.")
+                for channel, zone in enumerate(zones):
+                    if zone.random_routine.enabled and channel not in self.controller.random_channels:
+                        raise ValueError(f"Zone {channel + 1}: random mode requires an assigned non-hot-water Tapo plug.")
                 save_zones(self.config, zones)
                 self.revision = uuid.uuid4().hex
                 self.controller.apply(zones, now)
@@ -356,7 +365,7 @@ class Service:
             elif command in ("manual", "continuous", "test", "stop", "retry_station"):
                 channel = request.get("channel")
                 if type(channel) is not int or channel not in range(self.controller.channel_count):
-                    raise ValueError("Channel is not configured; configure the second board for channels 9-16.")
+                    raise ValueError("Channel is not configured; configure the appropriate appliance outputs.")
                 if channel not in self.controller.available_channels:
                     raise ValueError("This channel has no assigned output device; configure its Tapo plug first.")
                 if channel == self.controller.master_channel:

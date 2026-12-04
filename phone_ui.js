@@ -92,20 +92,25 @@ function tapoGraphTime(value, includeDate = false) {
 function voltageInterruptions(periods) {
   const interruptions = [];
   let current = null;
+  let currentSeconds = 0;
   for (const [index, period] of periods.entries()) {
     if (period.state === "Voltage") {
-      if (current) {
+      if (current && currentSeconds > 600) {
         current.return = period.start;
         interruptions.push(current);
+      }
+      if (current) {
         current = null;
+        currentSeconds = 0;
       }
     } else {
       if (!current) current = {start: period.start, return: null, atRangeStart: index === 0, zero: false, unknown: false};
+      currentSeconds += period.seconds;
       current.zero ||= period.state === "Zero";
       current.unknown ||= period.state === "Unknown";
     }
   }
-  if (current) interruptions.push(current);
+  if (current && currentSeconds > 600) interruptions.push(current);
   return interruptions;
 }
 
@@ -196,7 +201,7 @@ function addVoltageObservations(card, rows, start, duration) {
   detail.setAttribute("role", "status");
   const interruptions = document.createElement("div");
   interruptions.className = "voltage-interruptions";
-  interruptions.setAttribute("aria-label", "Missing or zero voltage and return times, newest first");
+  interruptions.setAttribute("aria-label", "Missing or zero-voltage periods longer than 10 minutes and return times, newest first");
   const periods = voltageInterruptions(observations).reverse();
   for (const period of periods) {
     const row = document.createElement("p");
@@ -207,7 +212,8 @@ function addVoltageObservations(card, rows, start, duration) {
     interruptions.append(row);
   }
   if (!periods.length) interruptions.textContent = observations.length
-    ? "No missing or zero-voltage periods in this range." : "Voltage observation periods unavailable.";
+    ? "No missing or zero-voltage periods longer than 10 minutes in this range."
+    : "Voltage observation periods unavailable.";
   const inspect = () => {
     const row = rows[Number(slider.value)];
     if (!row) {
@@ -362,7 +368,12 @@ const backToZones = document.querySelector("#back-to-zones");
 const exitMessage = document.querySelector("#exit-message");
 let exitDeadline = 0;
 let exitTimer;
+let exitRequested = false;
 const homeUrl = location.pathname + location.search;
+
+function navigationState(view) {
+  return {sprinklerNavigation: view};
+}
 
 function resetExitPrompt() {
   exitDeadline = 0;
@@ -371,12 +382,11 @@ function resetExitPrompt() {
 }
 
 function initializeNavigation() {
-  if (history.state?.sprinklerNavigation !== "active") {
-    // Keep one home guard behind the current view, not one entry per zone.
-    history.replaceState({sprinklerNavigation: "base"}, "", homeUrl);
-    history.pushState({sprinklerNavigation: "active"}, "", tapoView ? `${homeUrl}#tapo` : historyView ? `${homeUrl}#activity` : selectedChannel === null
-      ? homeUrl : `${homeUrl}#zone-${selectedChannel + 1}`);
-  }
+  const viewUrl = tapoView ? `${homeUrl}#tapo` : historyView ? `${homeUrl}#activity` : selectedChannel === null
+    ? homeUrl : `${homeUrl}#zone-${selectedChannel + 1}`;
+  // Rebuild a same-page guard even when the browser restores an active history state without its guard.
+  history.replaceState(navigationState("base"), "", homeUrl);
+  history.pushState(navigationState("active"), "", viewUrl);
 }
 
 function chooseZone(channel) {
@@ -388,7 +398,7 @@ function chooseZone(channel) {
   window.clearTimeout(tapoTimer);
   historyRequestId += 1;
   selectedChannel = channel;
-  history.replaceState({sprinklerNavigation: "active"}, "", channel === null
+  history.replaceState(navigationState("active"), "", channel === null
     ? homeUrl : `${homeUrl}#zone-${channel + 1}`);
   if (currentStatus) renderStatus(currentStatus);
   window.scrollTo(0, 0);
@@ -416,21 +426,26 @@ openHistory.addEventListener("click", () => {
   tapoView = false;
   tapoRequestId += 1;
   window.clearTimeout(tapoTimer);
-  history.replaceState({sprinklerNavigation: "active"}, "", `${homeUrl}#activity`);
+  history.replaceState(navigationState("active"), "", `${homeUrl}#activity`);
   if (currentStatus) renderStatus(currentStatus);
   window.scrollTo(0, 0);
   loadHistory(0);
 });
 window.addEventListener("popstate", (event) => {
+  if (exitRequested) {
+    history.back();
+    return;
+  }
   if (event.state?.sprinklerNavigation !== "base") return;
   if (tapoGraphChannel !== null) {
     closeTapoGraph();
-    history.pushState({sprinklerNavigation: "active"}, "", `${homeUrl}#tapo`);
+    history.pushState(navigationState("active"), "", `${homeUrl}#tapo`);
     loadTapo();
     return;
   }
   if (selectedChannel === null && !historyView && !tapoView && performance.now() < exitDeadline) {
     resetExitPrompt();
+    exitRequested = true;
     history.back();
     return;
   }
@@ -441,7 +456,7 @@ window.addEventListener("popstate", (event) => {
   tapoRequestId += 1;
   window.clearTimeout(tapoTimer);
   historyRequestId += 1;
-  history.pushState({sprinklerNavigation: "active"}, "", homeUrl);
+  history.pushState(navigationState("active"), "", homeUrl);
   if (currentStatus) renderStatus(currentStatus);
   window.scrollTo(0, 0);
   resetExitPrompt();
@@ -481,6 +496,7 @@ let historyAvailable = false;
 let historyFiltersAvailable = false;
 const durations = new Map();
 const reminderDrafts = new Map();
+const randomDrafts = new Map();
 
 openTapo.addEventListener("click", () => {
   closeTapoGraph();
@@ -489,7 +505,7 @@ openTapo.addEventListener("click", () => {
   historyView = false;
   historyRequestId += 1;
   tapoView = true;
-  history.replaceState({sprinklerNavigation: "active"}, "", `${homeUrl}#tapo`);
+  history.replaceState(navigationState("active"), "", `${homeUrl}#tapo`);
   if (currentStatus) renderStatus(currentStatus);
   window.scrollTo(0, 0);
   loadTapo(true);
@@ -830,12 +846,6 @@ function formatManualDuration(minutes) {
 }
 
 function renderStatus(status) {
-  const stationFaults = Object.entries(status.channel_faults || {});
-  document.querySelector("#group-health").textContent =
-    status.fault ? `Shared controller fault — both groups stopped; output states may be unknown: ${status.fault}`
-    : `Garden: ${status.garden_fault ? `FAULT — ${status.garden_fault}. Check hardware and restart.` : "enabled"}`
-    + ` · Appliances: ${stationFaults.length ? stationFaults.map(([channel, error]) =>
-      `station ${Number(channel) + 1} fault — ${error}`).join("; ") : "enabled"}`;
   document.querySelector("#stop-garden").disabled = !status.group_controls_supported;
   document.querySelector("#stop-appliances").disabled = !status.group_controls_supported
     || !status.channels.some(zone => zone.channel >= 8);
@@ -847,6 +857,8 @@ function renderStatus(status) {
   backToZones.classList.toggle("hidden", selectedChannel === null && !historyView && !tapoView);
   const focused = document.activeElement;
   const reminderSettingsOpen = channels.querySelector(".reminder-settings")?.open === true;
+  const randomSettingsOpen = channels.querySelector(".random-settings")?.open === true;
+  const focusRandomField = focused?.dataset.randomField;
   const focusTile = focused?.dataset.zoneChannel;
   const focusDurationSelect = focused?.matches("select[id^='duration-']") ? focused.id : null;
   const focusChannel = focused?.dataset.durationChannel;
@@ -860,7 +872,16 @@ function renderStatus(status) {
     && ["fault", "operation_held", "rain_paused", "restore_restart_required",
       "manual_timers_supported", "continuous_supported", "continuous_reminders_supported", "revision"]
       .every(key => currentStatus[key] === status[key]));
-  if (!preserveDurationPicker) channels.replaceChildren();
+  const randomZoneState = value => {
+    const zone = value?.channels.find(item => item.channel === selectedChannel);
+    return zone ? {...zone, running: zone.running?.source || null} : null;
+  };
+  const preserveRandomPicker = Boolean(focusRandomField && focused.type === "time" && !focused.disabled
+    && currentStatus && JSON.stringify(randomZoneState(currentStatus)) === JSON.stringify(randomZoneState(status))
+    && ["fault", "operation_held", "rain_paused", "restore_restart_required", "revision"]
+      .every(key => currentStatus[key] === status[key]));
+  const preservePicker = preserveDurationPicker || preserveRandomPicker;
+  if (!preservePicker) channels.replaceChildren();
   currentStatus = status;
   rainPauseButton.disabled = Boolean(status.fault || status.restore_restart_required);
   rainPauseButton.textContent = status.rain_paused ? "Rain Pause: ON" : "Rain Pause: OFF";
@@ -868,7 +889,7 @@ function renderStatus(status) {
   rainPauseButton.classList.toggle("danger", status.rain_paused);
   document.querySelector("#backup-panel").open ||= Boolean(status.operation_held);
   zoneGrid.replaceChildren();
-  for (let channel = 0; channel < 16; channel += 1) {
+  for (let channel = 0; channel < Math.max(16, status.channels.length); channel += 1) {
     const zone = status.channels.find(item => item.channel === channel);
     const tile = document.createElement("button");
     tile.type = "button";
@@ -958,7 +979,7 @@ function renderStatus(status) {
   historyFiltersAvailable = status.history_filters_supported === true;
   const selectedFilter = historyFilter.value;
   const filters = [["all", "All activity"], ["system", "System"], ["faults", "Faults"],
-    ...Array.from({ length: 16 }, (_, channel) => {
+    ...Array.from({ length: Math.max(16, status.channels.length) }, (_, channel) => {
       const zone = status.channels.find(item => item.channel === channel);
       return [String(channel), `Channel ${channel + 1}${zone ? `: ${zone.name}` : ""}`];
     })];
@@ -982,7 +1003,7 @@ function renderStatus(status) {
     historyOlder.disabled = true;
   }
   for (const zone of status.channels) {
-    if (zone.channel !== selectedChannel || preserveDurationPicker) continue;
+    if (zone.channel !== selectedChannel || preservePicker) continue;
     const card = document.createElement("article");
     card.className = "channel";
     const heading = document.createElement("div");
@@ -1035,7 +1056,8 @@ function renderStatus(status) {
     if (!zone.master && !status.fault && zone.available !== false && status.next_schedule_supported) {
       const next = document.createElement("p");
       next.className = "channel-state";
-      next.textContent = zone.continuous_schedule
+      next.textContent = zone.random_routine?.enabled ? "Random routine overrides the saved schedule"
+        : zone.continuous_schedule
         ? `24/7 routine: ${zone.enabled ? "enabled — no daily OFF/ON cycle" : "stopped — resume explicitly"}`
         : `Next scheduled start (controller local time): ${zone.next_start
           ? zone.next_start.replace("T", " ") : "none"}`;
@@ -1172,7 +1194,7 @@ function renderStatus(status) {
       stopButton.className = "quiet";
       stopButton.type = "button";
       stopButton.textContent = "STOP";
-      stopButton.disabled = !zone.running && !zone.tapo?.off_peak && !zone.fault;
+      stopButton.disabled = !zone.running && !zone.tapo?.off_peak && !zone.fault && !zone.random_routine?.enabled;
       stopButton.addEventListener("click", () => sendCommand("stop", zone.channel));
       actions.append(runButton, stopButton);
       if (zone.fault && zone.channel >= 8) {
@@ -1252,6 +1274,80 @@ function renderStatus(status) {
       }
       schedules.append(scheduleTitle, pauseHelp, groups);
       card.append(schedules);
+      const eligibleRandom = zone.tapo?.assigned && !zone.tapo.off_peak;
+      if (zone.random_routine && (eligibleRandom || zone.random_routine.enabled)) {
+        const settings = document.createElement("details");
+        settings.className = "random-settings";
+        settings.open = randomSettingsOpen;
+        const title = document.createElement("summary");
+        title.textContent = "Random routine";
+        const draft = randomDrafts.get(zone.channel) || {...zone.random_routine};
+        const enabledLabel = document.createElement("label");
+        const enabled = document.createElement("input");
+        enabled.type = "checkbox";
+        enabled.checked = draft.enabled;
+        enabled.dataset.randomField = "enabled";
+        enabled.addEventListener("change", () => {
+          draft.enabled = enabled.checked;
+          randomDrafts.set(zone.channel, draft);
+        });
+        enabledLabel.append(enabled, document.createTextNode(" Enable random routine"));
+        const fields = document.createElement("div");
+        fields.className = "duration-controls";
+        for (const [key, labelText, type] of [
+          ["start", "From", "time"], ["stop", "To", "time"],
+          ["minimum_minutes", "Minimum ON/OFF minutes", "number"],
+          ["maximum_minutes", "Maximum ON/OFF minutes", "number"],
+        ]) {
+          const label = document.createElement("label");
+          label.textContent = labelText;
+          const input = document.createElement("input");
+          input.type = type;
+          input.value = String(draft[key]);
+          input.dataset.randomField = key;
+          if (type === "number") { input.min = "1"; input.max = "1440"; input.step = "1"; }
+          input.addEventListener("input", () => {
+            draft[key] = input.value;
+            randomDrafts.set(zone.channel, draft);
+          });
+          label.append(input);
+          fields.append(label);
+        }
+        const help = document.createElement("p");
+        help.textContent = eligibleRandom
+          ? "Daily. Random mode replaces the saved routine until disabled. STOP keeps this window stopped, even after restart. Manual Run, Rain Pause and fault protection still apply."
+          : "This plug is no longer eligible. Disable random mode and save.";
+        const save = document.createElement("button");
+        save.type = "button";
+        save.className = "quiet";
+        save.textContent = "Save random settings";
+        save.disabled = !status.random_routine_supported || Boolean(status.fault || status.restore_restart_required);
+        save.addEventListener("click", async () => {
+          const min = String(draft.minimum_minutes);
+          const max = String(draft.maximum_minutes);
+          if (!/^[0-9]+$/.test(min) || !/^[0-9]+$/.test(max) ||
+              Number(min) < 1 || Number(max) > 1440 || Number(min) > Number(max)) {
+            showNotice("Random ON/OFF durations must be whole minutes from 1 to 1440, with minimum no greater than maximum.");
+            return;
+          }
+          save.disabled = true;
+          try {
+            const result = await request("/api/random-routine", {
+              method: "POST",
+              body: JSON.stringify({channel: zone.channel, enabled: draft.enabled, start: draft.start,
+                stop: draft.stop, minimum_minutes: Number(min), maximum_minutes: Number(max), revision: status.revision}),
+            });
+            randomDrafts.delete(zone.channel);
+            renderStatus(result.status);
+            showNotice("Random routine settings saved.");
+          } catch (error) {
+            await refresh();
+            showNotice(`Cannot save random routine: ${error.message}`);
+          }
+        });
+        settings.append(title, enabledLabel, fields, help, save);
+        card.append(settings);
+      }
       const reminderControls = document.createElement("div");
       reminderControls.className = "duration-controls reminder-controls";
       const reminderLabel = document.createElement("label");
@@ -1324,6 +1420,9 @@ function renderStatus(status) {
     if (restored && !restored.disabled && !restored.classList.contains("hidden")) {
       restored.focus();
       restored.setSelectionRange(focusStart, focusEnd);
+    }
+    if (focusRandomField && !preserveRandomPicker) {
+      channels.querySelector(`[data-random-field="${focusRandomField}"]`)?.focus({ preventScroll: true });
     }
   }
   updated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
@@ -1570,7 +1669,7 @@ stopAllButton.addEventListener("click", async () => {
 
 for (const [id, action, label] of [
   ["stop-garden", "stop_garden", "garden stations 1–8 only"],
-  ["stop-appliances", "stop_appliances", "appliance stations 9–16 only"],
+  ["stop-appliances", "stop_appliances", "all appliance stations"],
 ]) {
   document.querySelector(`#${id}`).addEventListener("click", async () => {
     if (window.confirm(`Stop ${label}? The other group will not be stopped.`)) {

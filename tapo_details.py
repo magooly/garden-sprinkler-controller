@@ -407,23 +407,27 @@ def voltage_periods(samples: list[dict], start: datetime, end: datetime) -> list
     return periods
 
 
-def voltage_interruptions(periods: list[dict]) -> list[dict]:
-    """Group consecutive zero/unknown periods until voltage is observed again."""
+def voltage_interruptions(periods: list[dict], minimum_seconds: float = 600) -> list[dict]:
+    """Group zero/unknown periods, returning only those longer than the threshold."""
     interruptions: list[dict] = []
     current: dict | None = None
+    current_seconds = 0.0
     for index, period in enumerate(periods):
         if period["state"] == "Voltage":
-            if current is not None:
+            if current is not None and current_seconds > minimum_seconds:
                 current["return"] = period["start"]
                 interruptions.append(current)
+            if current is not None:
                 current = None
+                current_seconds = 0.0
         else:
             if current is None:
                 current = {"start": period["start"], "return": None,
                            "at_range_start": index == 0, "zero": False, "unknown": False}
+            current_seconds += period["seconds"]
             current["zero"] |= period["state"] == "Zero"
             current["unknown"] |= period["state"] == "Unknown"
-    if current is not None:
+    if current is not None and current_seconds > minimum_seconds:
         interruptions.append(current)
     return interruptions
 

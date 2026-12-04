@@ -57,10 +57,11 @@ def load_mapping(path: Path) -> tuple[Plug | None, ...]:
 def decode_mapping(data: object) -> tuple[Plug | None, ...]:
     if (
         not isinstance(data, dict) or set(data) != {"version", "plugs"}
-        or type(data["version"]) is not int or data["version"] != 1
-        or not isinstance(data["plugs"], list) or len(data["plugs"]) != 8
+        or type(data["version"]) is not int or data["version"] not in (1, 2)
+        or not isinstance(data["plugs"], list)
+        or len(data["plugs"]) != (8 if data["version"] == 1 else 16)
     ):
-        raise ValueError("Tapo mapping must contain version 1 and eight plug assignments.")
+        raise ValueError("Tapo mapping must contain version 1 with eight or version 2 with sixteen plug assignments.")
     result: list[Plug | None] = []
     for record in data["plugs"]:
         if record is None:
@@ -233,19 +234,19 @@ class HotWaterOutput:
 
 
 class TapoRelays:
-    """Keep Waveshare channels 1-8; map channels 9-16 to individually assigned plugs."""
+    """Keep Waveshare channels 1-8; map remaining channels to assigned plugs."""
 
     def __init__(self, primary: WaveshareRelays, config: Path) -> None:
         self.primary = primary
         self.plugs = load_mapping(mapping_path(config))
         self.credentials = load_credentials(credentials_path(config)) if any(self.plugs) else None
         self.host, self.port, self.slave_id = primary.host, primary.port, primary.slave_id
-        self.channel_count = 16
+        self.channel_count = 8 + len(self.plugs)
         self.devices = (primary,)
         self.available_channels = frozenset(range(8)) | frozenset(
             index + 8 for index, plug in enumerate(self.plugs) if plug is not None
         )
-        self.states: dict[int, bool | None] = {channel: None for channel in range(8, 16)}
+        self.states: dict[int, bool | None] = {channel: None for channel in range(8, self.channel_count)}
         self.errors: dict[int, str] = {}
         self.hot_water = (
             HotWaterOutput(self.plugs[7], self.credentials)
@@ -254,7 +255,7 @@ class TapoRelays:
         self.requested_channels = frozenset({15}) if self.hot_water else frozenset()
 
     def set_relay(self, channel: int, energized: bool) -> None:
-        if type(channel) is not int or channel not in range(16) or type(energized) is not bool:
+        if type(channel) is not int or channel not in range(self.channel_count) or type(energized) is not bool:
             raise ValueError("Choose a configured channel and boolean state.")
         if channel < 8:
             self.primary.set_relay(channel, energized)
@@ -288,7 +289,7 @@ class TapoRelays:
                     logging.error("Station %s read unavailable: %s", index + 1, error)
                 else:
                     self.errors.pop(index, None)
-        return primary + tuple(self.states[channel] for channel in range(8, 16))
+        return primary + tuple(self.states[channel] for channel in range(8, self.channel_count))
 
     def status(self) -> list[dict[str, object]]:
         return [
@@ -328,17 +329,18 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("prepare", help="Create eight unassigned slots; no network access")
+    commands.add_parser("expand", help="Add unassigned stations 17-24 while the controller is stopped")
     commands.add_parser("credentials", help="Prompt privately for TP-Link credentials")
     scan = commands.add_parser("discover", help="Read-only LAN discovery; no switching")
     scan.add_argument("--target", default="255.255.255.255")
     assign = commands.add_parser("assign", help="Assign a plug for the next controller restart")
-    assign.add_argument("channel", type=int, choices=range(9, 17))
+    assign.add_argument("channel", type=int, choices=range(9, 25))
     assign.add_argument("host")
     assign.add_argument("mac")
     assign.add_argument("--off-peak", action="store_true",
                         help="Isolate zone 16 hot-water failures and reconcile current requests")
     unassign = commands.add_parser("unassign", help="Remove an assignment while the controller is stopped")
-    unassign.add_argument("channel", type=int, choices=range(9, 17))
+    unassign.add_argument("channel", type=int, choices=range(9, 25))
     commands.add_parser("show", help="Show assignments; never credentials")
     args = parser.parse_args()
     config = args.config.expanduser()
@@ -368,7 +370,7 @@ def main() -> None:
             print(json.dumps(found, indent=2))
             if not found:
                 print("No P110M plugs discovered. No switching commands were sent.")
-        elif args.command in ("assign", "unassign"):
+        elif args.command in ("assign", "unassign", "expand"):
             # Use the same settings lock as the service, including custom socket paths.
             with config.with_name(config.name + ".service.lock").open("a") as lock:
                 try:
@@ -379,14 +381,20 @@ def main() -> None:
                 records = [None if plug is None else {
                     "host": plug.host, "mac": plug.mac, **({"off_peak": True} if plug.off_peak else {}),
                 } for plug in plugs]
-                records[args.channel - 9] = (
-                    {"host": args.host, "mac": normalize_mac(args.mac),
-                     **({"off_peak": True} if args.off_peak else {})} if args.command == "assign" else None
-                )
-                data = {"version": 1, "plugs": records}
+                if args.command == "expand":
+                    if len(records) == 8:
+                        records.extend([None] * 8)
+                else:
+                    if args.channel - 9 >= len(records):
+                        raise ValueError("Expand the Tapo slots before assigning stations 17-24.")
+                    records[args.channel - 9] = (
+                        {"host": args.host, "mac": normalize_mac(args.mac),
+                         **({"off_peak": True} if args.off_peak else {})} if args.command == "assign" else None
+                    )
+                data = {"version": 2 if len(records) == 16 else 1, "plugs": records}
                 decode_mapping(data)
                 _save_json(path, data)
-            print("Assignment saved. Startup requests OFF; isolated hot water is confirmed asynchronously.")
+            print("Tapo configuration saved. Startup requests OFF; isolated hot water is confirmed asynchronously.")
         else:
             print(json.dumps([
                 {"channel": index, "host": plug.host if plug else None, "mac": plug.mac if plug else None}

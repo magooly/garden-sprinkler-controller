@@ -95,6 +95,7 @@ class ContinuousScheduleTests(unittest.TestCase):
         old["version"] = 9
         for zone in old["zones"]:
             del zone["continuous_schedule"]
+            del zone["random_routine"]
         old["zones"][15].update(enabled=True, schedule=[["00:00", "23:59"] + [""] * 6] * 7)
         decoded = decode_zones(old)
         self.assertFalse(decoded[15].continuous_schedule)

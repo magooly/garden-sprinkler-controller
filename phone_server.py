@@ -157,7 +157,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Invalid status from the sprinkler service.") from error
         if (
-            type(channel_count) is not int or channel_count not in (8, 16)
+            type(channel_count) is not int or channel_count not in (8, 16, 24)
             or channel_count > len(zones)
             or (master_channel is not None and type(master_channel) is not int)
             or type(rain_paused) is not bool or type(pump_on) is not bool
@@ -224,6 +224,14 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 "max_manual_minutes": zone.max_manual_minutes,
                 "continuous_reminder_minutes": zone.continuous_reminder_minutes,
                 "continuous_schedule": zone.continuous_schedule,
+                "random_routine": {
+                    "enabled": zone.random_routine.enabled,
+                    "start": zone.random_routine.start,
+                    "stop": zone.random_routine.stop,
+                    "minimum_minutes": zone.random_routine.minimum_minutes,
+                    "maximum_minutes": zone.random_routine.maximum_minutes,
+                    "stopped_window": zone.random_routine.stopped_window,
+                },
                 "master": channel == master_channel,
                 "running": runs.get(channel),
                 "pump_on": pump_on if channel == master_channel else False,
@@ -245,6 +253,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
             "history_filters_supported": data.get("history_filters_supported") is True,
             "continuous_reminders_supported": data.get("continuous_reminders_supported") is True,
             "continuous_schedule_supported": data.get("continuous_schedule_supported") is True,
+            "random_routine_supported": data.get("random_routine_supported") is True,
             "revision": data.get("revision"),
             "backup_supported": data.get("full_backup_supported") is True,
             "operation_held": data.get("operation_held") is True,
@@ -296,7 +305,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 values = query.get("channel", [])
                 ranges = query.get("hours", ["24"])
                 if (set(query) - {"channel", "hours"} or len(values) != 1
-                    or values[0] not in tuple(str(i) for i in range(8, 16))
+                    or values[0] not in tuple(str(i) for i in range(8, 24))
                     or len(ranges) != 1 or ranges[0] not in ("6", "24", "168")):
                     raise ValueError("Choose an assigned Tapo channel.")
                 result = exchange(self.server.service_socket, {
@@ -329,7 +338,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 category = filters[0]
                 if category not in ("all", "system", "faults") and (
                     not category.isascii() or not category.isdecimal()
-                    or len(category) > 2 or int(category) not in range(16)
+                    or len(category) > 2 or int(category) not in range(24)
                 ):
                     raise ValueError("Invalid history filter.")
                 command = {"command": "history", "offset": int(values[0])}
@@ -344,7 +353,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
-        if path not in ("/api/login", "/api/logout", "/api/command", "/api/restore", "/api/reminder", "/api/window-pause", "/api/continuous-schedule",
+        if path not in ("/api/login", "/api/logout", "/api/command", "/api/restore", "/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine",
                         "/api/backup", "/api/backup-preview", "/api/tapo-rate"):
             self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return
@@ -385,7 +394,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 from tapo_details import parse_electricity_rate
                 if set(body) != {"channel", "rate", "expected_rate"}:
                     raise ValueError("Choose a plug and enter its electricity rate.")
-                if type(body["channel"]) is not int or body["channel"] not in range(8, 16):
+                if type(body["channel"]) is not int or body["channel"] not in range(8, 24):
                     raise ValueError("Choose an assigned Tapo channel.")
                 parse_electricity_rate(body["rate"])
                 expected = body["expected_rate"]
@@ -432,10 +441,10 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
             except (OSError, RuntimeError) as error:
                 self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
             return
-        if path in ("/api/reminder", "/api/window-pause", "/api/continuous-schedule"):
+        if path in ("/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine"):
             try:
                 channel, minutes, revision = body.get("channel"), body.get("minutes"), body.get("revision")
-                if type(channel) is not int or channel not in range(16):
+                if type(channel) is not int or channel not in range(24):
                     raise ValueError("Choose a configured channel.")
                 group, paused = body.get("group"), body.get("paused")
                 if path == "/api/continuous-schedule" and type(body.get("enabled")) is not bool:
@@ -458,8 +467,24 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Choose a configured non-pump channel.")
                 if path == "/api/continuous-schedule":
                     if channel < 8 or current.get("continuous_schedule_supported") is not True:
-                        raise ValueError("24/7 routines require stations 9-16 and the updated controller service.")
+                        raise ValueError("24/7 routines require an appliance station and the updated controller service.")
                     zones[channel] = replace(zones[channel], continuous_schedule=body["enabled"], enabled=body["enabled"])
+                elif path == "/api/random-routine":
+                    if current.get("random_routine_supported") is not True:
+                        raise ValueError("Restart the updated controller service to configure random mode.")
+                    tapo = current.get("tapo")
+                    plug = next((item for item in tapo or [] if item.get("channel") == channel), None)
+                    if (not plug or not plug.get("assigned") or plug.get("off_peak")) and not (
+                        zones[channel].random_routine.enabled and body.get("enabled") is False
+                    ):
+                        raise ValueError("Random mode requires an assigned non-hot-water Tapo plug.")
+                    routine = replace(
+                        zones[channel].random_routine,
+                        enabled=body.get("enabled"), start=body.get("start"), stop=body.get("stop"),
+                        minimum_minutes=body.get("minimum_minutes"), maximum_minutes=body.get("maximum_minutes"),
+                    )
+                    routine.validate()
+                    zones[channel] = replace(zones[channel], random_routine=routine)
                 elif path == "/api/window-pause":
                     windows = list(zones[channel].paused_windows)
                     windows[group] = paused
@@ -541,7 +566,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
             command = {"command": "rain_pause", "paused": paused}
         elif action in ("run", "continuous", "stop", "retry_station"):
             channel = body.get("channel")
-            if type(channel) is not int or channel < 0 or channel >= 16:
+            if type(channel) is not int or channel < 0 or channel >= 24:
                 self._error(HTTPStatus.BAD_REQUEST, "Choose a configured channel.")
                 return
             command = {

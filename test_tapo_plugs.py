@@ -130,6 +130,25 @@ class TapoSetupTests(unittest.TestCase):
         path.write_text(json.dumps({"username": "test@example.invalid", "password": "private-value"}))
         path.chmod(0o600)
 
+    def test_expanding_preserves_assignments_and_adds_eight_unassigned_slots(self) -> None:
+        self.mapping["plugs"][7] = {"host": "192.168.0.121", "mac": MAC, "off_peak": True}
+        self.write_mapping()
+        for _ in range(2):
+            with patch("sys.argv", ["tapo_plugs.py", "--config", str(self.config), "expand"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                main()
+        saved = json.loads(mapping_path(self.config).read_text())
+        self.assertEqual(saved["version"], 2)
+        self.assertEqual(saved["plugs"][:8], self.mapping["plugs"])
+        self.assertEqual(saved["plugs"][8:], [None] * 8)
+        self.assertTrue(load_mapping(mapping_path(self.config))[7].off_peak)
+        with patch("sys.argv", [
+            "tapo_plugs.py", "--config", str(self.config), "assign",
+            "24", "192.168.0.55", "00:00:00:00:00:24",
+        ]), contextlib.redirect_stdout(io.StringIO()):
+            main()
+        self.assertEqual(load_mapping(mapping_path(self.config))[15].host, "192.168.0.55")
+
     def test_bad_assignments_are_rejected(self) -> None:
         for record in ({"host": "8.8.8.8", "mac": MAC}, {"host": "192.168.0.50", "mac": "bad"},
                        {"host": "127.0.0.1", "mac": MAC}):

@@ -127,6 +127,21 @@ class TimetableTests(unittest.TestCase):
         self.assertIn("New lights", reloaded.status(zones, 8)["names"])
         self.assertEqual(reloaded.load("Both", default_zones(16), 8)[8].schedule, zones[8].schedule)
 
+    def test_third_bank_profiles_are_independent_and_survive_reload(self) -> None:
+        zones = default_zones(24)
+        zones[16] = Zone("Solar light", True, schedule_for((1,)))
+        self.store.save("Garden", zones, 0)
+        self.store.save("Third bank", zones, 16)
+        self.assertEqual(json.loads(self.store.path.read_text())["version"], 3)
+        restored = TimetableProfiles(self.path)
+        self.assertEqual(restored.status(zones, 0)["selected"], "Garden")
+        self.assertEqual(restored.status(zones, 16)["selected"], "Third bank")
+        changed = list(zones)
+        changed[16] = Zone("Solar light")
+        loaded = restored.load("Third bank", changed, 16)
+        self.assertEqual(loaded[16].schedule, zones[16].schedule)
+        self.assertEqual(loaded[:16], changed[:16])
+
     def test_invalid_banks_do_not_write_or_change_recovery(self) -> None:
         self.store.save("Summer", default_zones())
         original = self.store.path.read_bytes()

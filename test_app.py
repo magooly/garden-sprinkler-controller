@@ -1,9 +1,14 @@
 """GUI rain-pause and pump checks with all physical relay writes mocked."""
 
 import os
+import errno
+import subprocess
+import sys
 import tempfile
 import time
+import tkinter as tk
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -11,11 +16,11 @@ from unittest.mock import patch
 import customtkinter as ctk
 
 from app import (
-    GREY, RUNNING_RED, SCHEDULED_GREEN, SprinklerApp, display_time,
-    overlap_notices,
+    GREY, RUNNING_RED, SCHEDULED_GREEN, DesktopButton, SprinklerApp, ZoneFields, display_time,
+    desktop_hang_diagnostics, desktop_instance, main, overlap_notices, set_desktop_process_name,
 )
 from controller import (
-    Zone, default_zones, load_rain_pause, load_zones, rain_pause_path, save_zones,
+    RandomRoutine, Zone, default_zones, load_rain_pause, load_zones, rain_pause_path, save_zones,
 )
 from test_controller import schedule_for
 from waveshare_relay import WaveshareRelays
@@ -23,8 +28,267 @@ from service_client import ServiceClient
 from test_service import FakeDevice, RunningService
 
 
+class DesktopInstanceTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.socket = Path(self.directory.name) / "runtime" / "control.sock"
+        self.enterContext(patch("app.DEFAULT_CONFIG", Path(self.directory.name) / "settings.json"))
+        self.rename = self.enterContext(patch("app.set_desktop_process_name"))
+        socket_patch = patch("app.default_socket", return_value=self.socket)
+        socket_patch.start()
+        self.addCleanup(socket_patch.stop)
+
+    def test_lock_excludes_duplicates_and_releases_after_exception(self):
+        with self.assertRaisesRegex(RuntimeError, "desktop failed"):
+            with desktop_instance():
+                with self.assertRaises(BlockingIOError):
+                    with desktop_instance():
+                        self.fail("Duplicate desktop acquired the lock")
+                raise RuntimeError("desktop failed")
+        with desktop_instance():
+            self.assertTrue(self.socket.parent.with_name("garden-sprinkler-desktop.lock").exists())
+
+    def test_controller_runtime_directory_recreation_does_not_bypass_lock(self):
+        self.socket.parent.mkdir()
+        with desktop_instance():
+            self.socket.parent.rmdir()
+            self.socket.parent.mkdir()
+            with self.assertRaises(BlockingIOError):
+                with desktop_instance():
+                    self.fail("Controller restart bypassed the desktop lock")
+
+    def test_lock_releases_after_process_exits_without_cleanup(self):
+        subprocess.run(
+            [sys.executable, "-c",
+             "import os\nfrom pathlib import Path\nfrom unittest.mock import patch\n"
+             "from app import desktop_instance\n"
+             f"with patch('app.default_socket', return_value=Path({str(self.socket)!r})):\n"
+             "    with desktop_instance():\n"
+             "        os._exit(0)\n"],
+            cwd=Path(__file__).parent, check=True, timeout=15,
+        )
+        with desktop_instance():
+            pass
+    def test_duplicate_launch_notifies_without_connecting_even_with_other_socket(self):
+        with desktop_instance(), \
+                patch("sys.argv", ["app.py", "--socket", str(self.socket.with_name("other.sock"))]), \
+                patch("app.ctk.CTk") as root, \
+                patch("app.messagebox.showinfo") as notice, \
+                patch("app.ServiceClient") as client:
+            with self.assertLogs(level="WARNING"), self.assertRaises(SystemExit) as exit:
+                main()
+            self.assertEqual(exit.exception.code, 0)
+            notice.assert_called_once()
+            root.return_value.destroy.assert_called_once()
+            client.assert_not_called()
+
+    def test_lock_error_prevents_connection_and_reports_failure(self):
+        with patch("sys.argv", ["app.py"]), \
+                patch("app.Path.open", side_effect=PermissionError("Access denied")), \
+                patch("app.ctk.CTk"), \
+                patch("app.messagebox.showerror") as notice, \
+                patch("app.ServiceClient") as client:
+            with self.assertLogs(level="ERROR"), self.assertRaises(SystemExit) as exit:
+                main()
+            self.assertEqual(exit.exception.code, 1)
+            self.assertIn("Access denied", notice.call_args.args[1])
+            client.assert_not_called()
+
+    def test_main_holds_lock_through_connection_and_shutdown(self):
+        def check_locked(*args):
+            with self.assertRaises(BlockingIOError):
+                with desktop_instance():
+                    self.fail("Desktop lock released too early")
+
+        with patch("sys.argv", ["app.py"]), \
+                patch("app.ServiceClient") as client, \
+                patch("app.SprinklerApp") as app:
+            client.side_effect = check_locked
+            app.return_value.mainloop.side_effect = check_locked
+            app.return_value.controller.closed = False
+            app.return_value.controller.close.side_effect = check_locked
+            main()
+            self.rename.assert_called_once()
+            client.assert_called_once()
+            app.return_value.mainloop.assert_called_once()
+            app.return_value.controller.close.assert_called_once()
+            app.return_value.after.assert_called_once()
+            self.assertEqual(app.return_value.after.call_args.args[0], 1000)
+        with desktop_instance():
+            pass
+
+
+class DesktopProcessNameTests(unittest.TestCase):
+    def test_only_desktop_startup_changes_linux_process_name(self):
+        result = subprocess.run(
+            [sys.executable, "-c",
+             "from pathlib import Path\n"
+             "from app import set_desktop_process_name\n"
+             "assert Path('/proc/self/comm').read_text().strip() != 'SprinklerApp'\n"
+             "set_desktop_process_name()\n"
+             "print(Path('/proc/self/comm').read_text().strip())\n"],
+            cwd=Path(__file__).parent, check=True, capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.stdout.strip(), "SprinklerApp")
+
+    def test_process_naming_failure_preserves_os_error(self):
+        with patch("app.ctypes.CDLL") as library, patch("app.ctypes.get_errno", return_value=errno.EPERM):
+            library.return_value.prctl.return_value = -1
+            with self.assertRaises(OSError) as raised:
+                set_desktop_process_name()
+        self.assertEqual(raised.exception.errno, errno.EPERM)
+
+
+class DesktopHangDiagnosticTests(unittest.TestCase):
+    def test_native_watchdog_records_stall_but_not_heartbeats_or_shutdown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "desktop-hangs.log"
+            subprocess.run(
+                [sys.executable, "-c",
+                 "import faulthandler, time\n"
+                 "from pathlib import Path\n"
+                 "from unittest.mock import patch\n"
+                 "from app import desktop_hang_diagnostics\n"
+                 "dump = faulthandler.dump_traceback_later\n"
+                 "def simulate_hang():\n"
+                 "    time.sleep(0.5)\n"
+                 "with patch('app.faulthandler.dump_traceback_later',\n"
+                 "           side_effect=lambda timeout, **kwargs: dump(0.2, **kwargs)):\n"
+                 f"    with desktop_hang_diagnostics(Path({str(path)!r})) as heartbeat:\n"
+                 "        for _ in range(10):\n"
+                 "            time.sleep(0.02)\n"
+                 "            heartbeat()\n"
+                 "        simulate_hang()\n"
+                 "        heartbeat()\n"
+                 "    time.sleep(0.3)\n"],
+                cwd=Path(__file__).parent, check=True, timeout=15,
+            )
+            text = path.read_text()
+            self.assertIn("Desktop started", text)
+            self.assertEqual(text.count("Timeout ("), 1)
+            self.assertIn("simulate_hang", text)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_rotates_large_log_and_cancels_watchdog_after_exception(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "desktop-hangs.log"
+            original = "x" * (1024 * 1024)
+            path.write_text(original)
+            with patch("app.faulthandler.dump_traceback_later") as dump, \
+                    patch("app.faulthandler.cancel_dump_traceback_later") as cancel:
+                with self.assertRaisesRegex(RuntimeError, "test failure"):
+                    with desktop_hang_diagnostics(path) as heartbeat:
+                        heartbeat()
+                        raise RuntimeError("test failure")
+            self.assertEqual(path.with_suffix(".log.previous").read_text(), original)
+            self.assertNotIn(original, path.read_text())
+            self.assertEqual(dump.call_count, 2)
+            cancel.assert_called_once()
+
+
+class RandomFieldsTests(unittest.TestCase):
+    def test_desktop_save_preserves_random_settings_and_stop_marker(self):
+        root = tk.Tcl()
+        routine = RandomRoutine(True, "18:00", "04:00", 3, 15, "2026-10-26")
+        zone = replace(default_zones(16)[8], random_routine=routine)
+        string = lambda value: tk.StringVar(root, value)
+        boolean = lambda value: tk.BooleanVar(root, value)
+        fields = ZoneFields(
+            string(zone.name), boolean(zone.enabled),
+            [[string(value) for value in day] for day in zone.schedule],
+            [boolean(value) for value in zone.paused_windows],
+            boolean(zone.rain_pause_exempt), boolean(zone.pump_exempt), string(""), string(""),
+            boolean(zone.continuous_schedule), boolean(routine.enabled), string(routine.start),
+            string(routine.stop), string("3"), string("15"), routine.stopped_window,
+        )
+        self.assertEqual(fields.read(), zone)
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY"), "Requires a graphical display")
+class DesktopButtonTests(unittest.TestCase):
+    def setUp(self):
+        self.root = ctk.CTk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        self.button = DesktopButton(self.root, text="RUN", fg_color="#123456", hover_color="#654321")
+
+    def test_identical_status_updates_do_not_redraw_button(self):
+        with patch.object(self.button, "_draw", wraps=self.button._draw) as draw:
+            for _ in range(100):
+                self.button.configure(text="RUN", state="normal", fg_color="#123456")
+            draw.assert_not_called()
+            self.button.configure(state="disabled")
+            draw.assert_called_once()
+        self.assertEqual(self.button.cget("state"), "disabled")
+
+    def test_hover_crossing_between_child_widgets_does_not_repaint(self):
+        event = tk.Event()
+        event.x_root, event.y_root = 10, 10
+        self.button._on_enter(event)
+        with patch.object(self.button, "winfo_containing", return_value=self.button._text_label), \
+                patch.object(self.button._canvas, "itemconfig", wraps=self.button._canvas.itemconfig) as paint:
+            for _ in range(100):
+                self.button._on_leave(event)
+                self.button._on_enter(event)
+            paint.assert_not_called()
+        with patch.object(self.button, "winfo_containing", return_value=None):
+            self.button._on_leave(event)
+        self.assertEqual(self.button._text_label.cget("background"), "#123456")
+
+    def test_hover_survives_status_redraw_and_clicks_obey_disabled_state(self):
+        self.button._on_enter()
+        self.button.configure(text="STOP", fg_color="#b63e4b")
+        self.assertEqual(self.button._text_label.cget("background"), "#654321")
+        with patch("app.messagebox.showinfo") as clicked:
+            self.button.configure(command=clicked, state="disabled")
+            self.button._clicked()
+            clicked.assert_not_called()
+            self.assertFalse(self.button._hover_active)
+            self.button.configure(state="normal")
+            self.button._on_enter()
+            self.button._clicked()
+            clicked.assert_called_once()
+            self.button._on_leave()
+        self.assertEqual(self.button._text_label.cget("background"), "#b63e4b")
+
+
 @unittest.skipUnless(os.environ.get("DISPLAY"), "Requires a graphical display")
 class RainPauseGuiTests(unittest.TestCase):
+    def test_expanded_bank_is_visible_and_selectable(self):
+        import json
+        from service import Service
+        from tapo_plugs import mapping_path
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "settings.json"
+            save_zones(config, default_zones(16))
+            mapping_path(config).write_text(json.dumps({"version": 2, "plugs": [None] * 16}))
+            service = Service(config, FakeDevice())
+            client = ServiceClient.__new__(ServiceClient)
+            client.closed = False
+            client._update(service.status())
+            with patch.object(client, "sync"):
+                other = SprinklerApp(config, client)
+                try:
+                    self.assertIn("Channels 17-24", other.board_selector.cget("values"))
+                    other.select_zone(23)
+                    self.assertEqual(other.selected, 23)
+                    self.assertEqual(other.board_selector.get(), "Channels 17-24")
+                    self.assertEqual(other._selected_bank(), 16)
+                    self.assertEqual(other.stop_appliances_button.cget("state"), "normal")
+                    self.assertIn("9-24", other.stop_appliances_button.cget("text"))
+                finally:
+                    other.dirty = False
+                    other.on_close()
+
+    def test_idle_refresh_does_not_repaint_unchanged_run_button(self):
+        self.app._refresh()
+        with patch.object(self.app.manual_button, "_draw", wraps=self.app.manual_button._draw) as draw:
+            for _ in range(100):
+                self.app._refresh()
+            draw.assert_not_called()
+        self.assertIsInstance(self.app.manual_button, DesktopButton)
+
     def test_system_health_is_read_only_and_refreshes(self):
         with tempfile.TemporaryDirectory() as directory:
             with RunningService(Path(directory)) as running:
@@ -249,6 +513,7 @@ class RainPauseGuiTests(unittest.TestCase):
                         self.assertIn("Missing from", interruption_text)
                         self.assertIn("voltage seen", interruption_text)
                         self.assertIn("at range start", interruption_text)
+                        self.assertEqual(len(interruption_text.strip().splitlines()), 2)
                         self.assertEqual(interruptions.cget("state"), "disabled")
                         yearly = next(w for w in children if type(w) is tk.Text
                                       and "2026: 12.5 kWh" in w.get("1.0", "end"))
@@ -1039,10 +1304,16 @@ class RainPauseGuiTests(unittest.TestCase):
                     other.select_zone(8)
                     self.assertIsNotNone(other.appliance_all_day_switch)
                     self.assertFalse(other.appliance_all_day_var.get())
+                    entry = other.schedule_entries[0, 0]
+                    with patch.object(ctk.CTkEntry, "configure", autospec=True) as configure:
+                        for _ in range(100):
+                            other._update_window_pause_buttons()
+                        configure.assert_not_called()
                     other.appliance_all_day_switch.toggle()
                     other.update()
                     self.assertTrue(other.fields[8].enabled.get())
                     self.assertTrue(other.fields[8].continuous_schedule.get())
+                    self.assertEqual(entry.cget("state"), "disabled")
                     self.assertEqual(other.fields[8].read().schedule, zones[8].schedule)
                     self.assertEqual(other.schedule_day_menu.cget("state"), "disabled")
                     self.assertEqual(other.copy_day_button.cget("state"), "disabled")
@@ -1060,6 +1331,7 @@ class RainPauseGuiTests(unittest.TestCase):
                     other.update()
                     self.assertFalse(other.fields[8].enabled.get())
                     self.assertFalse(other.fields[8].continuous_schedule.get())
+                    self.assertEqual(entry.cget("state"), "normal")
                     self.assertEqual(other.fields[8].read().schedule, zones[8].schedule)
                     self.assertEqual(other.schedule_day_menu.cget("state"), "normal")
                 finally:
@@ -1674,6 +1946,29 @@ class RainPauseGuiTests(unittest.TestCase):
         self.assertTrue(all(entry.cget("border_width") == 2
                             for entry in conflicting_entries))
         self.assertNotEqual(self.app.schedule_entries[0, 4].cget("border_color"), "#ff5555")
+
+    def test_schedule_highlights_redraw_only_on_change(self) -> None:
+        entry = self.app.schedule_entries[0, 0]
+        self.app._update_overlap_highlights()
+        with patch.object(ctk.CTkEntry, "configure", autospec=True) as configure:
+            for _ in range(100):
+                self.app._update_overlap_highlights()
+            configure.assert_not_called()
+        with patch.object(entry, "_draw", wraps=entry._draw) as draw:
+            draw.assert_not_called()
+            self.app.fields[0].schedule[0][2].set("06:10")
+            self.app.fields[0].schedule[0][3].set("06:30")
+            self.assertEqual(entry.cget("border_color"), "#ff5555")
+            self.assertEqual(entry.cget("border_width"), 2)
+            self.assertGreater(draw.call_count, 0)
+            draw.reset_mock()
+            self.app._update_overlap_highlights()
+            draw.assert_not_called()
+            self.app.fields[0].schedule[0][2].set("")
+            self.app.fields[0].schedule[0][3].set("")
+            self.assertNotEqual(entry.cget("border_color"), "#ff5555")
+            self.assertEqual(entry.cget("border_width"), 1)
+            self.assertGreater(draw.call_count, 0)
 
     def test_overlap_popup_appears_when_clicking_conflicting_stop_once(self) -> None:
         self.app.fields[0].schedule[0][2].set("06:10")

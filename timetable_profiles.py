@@ -60,26 +60,27 @@ class ProfileGroup:
 
 
 def channel_bank(zones: list[Zone], bank: object) -> int:
-    if type(bank) is not int or bank not in (0, 8) or bank + 8 > len(zones):
-        raise ValueError("Choose a configured timetable group: channels 1-8 or 9-16.")
+    if type(bank) is not int or bank not in (0, 8, 16) or bank + 8 > len(zones):
+        raise ValueError("Choose a configured eight-channel timetable group.")
     return bank
 
 
 class TimetableProfiles:
     def __init__(self, settings_path: Path) -> None:
         self.path = settings_path.with_name(settings_path.name + ".timetables.json")
-        self.groups = {bank: ProfileGroup({}) for bank in (0, 8)}
+        self.groups = {bank: ProfileGroup({}) for bank in (0, 8, 16)}
         if self.path.exists():
             data = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or type(data.get("version")) is not int:
                 raise ValueError(f"Invalid timetable profile file: {self.path}")
             if data["version"] == 1:
                 self._read_legacy(data)
-            elif data["version"] == 2 and set(data) == {"version", "groups"}:
+            elif data["version"] in (2, 3) and set(data) == {"version", "groups"}:
                 groups = data["groups"]
-                if not isinstance(groups, dict) or set(groups) != {"0", "8"}:
-                    raise ValueError("Timetable file must contain both channel groups.")
-                for bank in (0, 8):
+                banks = (0, 8) if data["version"] == 2 else (0, 8, 16)
+                if not isinstance(groups, dict) or set(groups) != {str(bank) for bank in banks}:
+                    raise ValueError("Timetable file must contain the expected channel groups.")
+                for bank in banks:
                     self.groups[bank] = self._read_group(groups[str(bank)], (8,), bank)
             else:
                 raise ValueError(f"Invalid timetable profile file: {self.path}")
@@ -117,11 +118,13 @@ class TimetableProfiles:
 
     def _write(self, bank: int, profiles: dict[str, list[dict[str, object]]], selected: str) -> None:
         groups = {**self.groups, bank: ProfileGroup(profiles, selected)}
+        extended = bool(groups[16].profiles or groups[16].selected)
         _save_json(self.path, {
-            "version": 2,
+            "version": 3 if extended else 2,
             "groups": {
                 str(index): {"selected": group.selected, "profiles": group.profiles}
                 for index, group in groups.items()
+                if index != 16 or extended
             },
         })
         self.groups = groups

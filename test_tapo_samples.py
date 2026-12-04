@@ -237,7 +237,7 @@ class SampleTests(unittest.TestCase):
                         voltage_v=value, sample_interval_seconds=60)
                    for index, value in enumerate(values)]
         periods = voltage_periods(samples, start, start + timedelta(minutes=len(values)))
-        interruptions = voltage_interruptions(periods)
+        interruptions = voltage_interruptions(periods, minimum_seconds=0)
         stamp = lambda minute: (start + timedelta(minutes=minute)).isoformat()
         self.assertEqual(interruptions, [
             {"start": stamp(0), "return": stamp(1), "at_range_start": True, "zero": False, "unknown": True},
@@ -246,8 +246,27 @@ class SampleTests(unittest.TestCase):
             {"start": stamp(7), "return": None, "at_range_start": False, "zero": False, "unknown": True},
         ])
         self.assertEqual(voltage_interruptions([{"state": "Voltage"}]), [])
-        self.assertEqual(voltage_interruptions([{"state": "Zero", "start": stamp(0)}]), [
+        self.assertEqual(voltage_interruptions([{"state": "Zero", "start": stamp(0), "seconds": 60}],
+                                               minimum_seconds=0), [
             {"start": stamp(0), "return": None, "at_range_start": True, "zero": True, "unknown": False}
+        ])
+
+    def test_voltage_interruptions_only_show_periods_longer_than_ten_minutes(self):
+        start = datetime.fromtimestamp(self.bucket, timezone.utc)
+        stamp = lambda minutes: (start + timedelta(minutes=minutes)).isoformat()
+        periods = [
+            {"state": "Voltage", "start": stamp(0), "seconds": 60},
+            {"state": "Unknown", "start": stamp(1), "seconds": 600},
+            {"state": "Voltage", "start": stamp(11), "seconds": 60},
+            {"state": "Zero", "start": stamp(12), "seconds": 601},
+            {"state": "Voltage", "start": stamp(22), "seconds": 60},
+            {"state": "Unknown", "start": stamp(23), "seconds": 601},
+        ]
+        self.assertEqual(voltage_interruptions(periods), [
+            {"start": stamp(12), "return": stamp(22), "at_range_start": False,
+             "zero": True, "unknown": False},
+            {"start": stamp(23), "return": None, "at_range_start": False,
+             "zero": False, "unknown": True},
         ])
 
     def test_legacy_quarter_hour_history_preserves_readings_without_filling_new_slots(self):
