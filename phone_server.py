@@ -228,6 +228,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 "pump_exempt": zone.pump_exempt,
                 "max_manual_minutes": zone.max_manual_minutes,
                 "continuous_reminder_minutes": zone.continuous_reminder_minutes,
+                "max_current_amps": zone.max_current_amps,
                 "continuous_schedule": zone.continuous_schedule,
                 "random_routine": {
                     "enabled": zone.random_routine.enabled,
@@ -364,7 +365,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
         if path not in ("/api/login", "/api/logout", "/api/command", "/api/restore", "/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine",
-                        "/api/backup", "/api/backup-preview", "/api/tapo-rate", "/api/solar-gate"):
+                        "/api/backup", "/api/backup-preview", "/api/tapo-rate", "/api/solar-gate", "/api/current-limit"):
             self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return
         try:
@@ -478,7 +479,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
             except (OSError, RuntimeError) as error:
                 self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
             return
-        if path in ("/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine"):
+        if path in ("/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine", "/api/current-limit"):
             try:
                 channel, minutes, revision = body.get("channel"), body.get("minutes"), body.get("revision")
                 if type(channel) is not int or channel not in range(24):
@@ -492,6 +493,11 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Choose a schedule group from 0 to 3 and a true or false pause state.")
                 if path == "/api/reminder" and minutes is not None and (type(minutes) is not int or not 1 <= minutes <= MAX_MANUAL_MINUTES):
                     raise ValueError("Reminder must be blank or 1 to 1440 minutes.")
+                amps = body.get("amps")
+                if path == "/api/current-limit" and amps is not None and (
+                    isinstance(amps, bool) or not isinstance(amps, (int, float)) or not 0 < amps <= 16
+                ):
+                    raise ValueError("Current limit must be blank or above 0 and at most 16 amps.")
                 if not isinstance(revision, str) or not revision:
                     raise ValueError("A settings revision is required.")
                 current = exchange(self.server.service_socket, {"command": "status"})
@@ -522,6 +528,12 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                     )
                     routine.validate()
                     zones[channel] = replace(zones[channel], random_routine=routine)
+                elif path == "/api/current-limit":
+                    tapo = current.get("tapo")
+                    plug = next((item for item in tapo or [] if item.get("channel") == channel), None)
+                    if not plug or not plug.get("assigned"):
+                        raise ValueError("Current limits require an assigned Tapo plug with energy readings.")
+                    zones[channel] = replace(zones[channel], max_current_amps=amps)
                 elif path == "/api/window-pause":
                     windows = list(zones[channel].paused_windows)
                     windows[group] = paused

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -194,6 +195,7 @@ class Zone:
     max_manual_minutes: int | None = None
     continuous_reminder_minutes: int | None = None
     continuous_schedule: bool = False
+    max_current_amps: int | float | None = None
     random_routine: RandomRoutine = field(default_factory=RandomRoutine)
 
     def validate(self) -> None:
@@ -222,6 +224,13 @@ class Zone:
             or not 1 <= self.continuous_reminder_minutes <= MAX_MANUAL_MINUTES
         ):
             raise ValueError("Continuous reminder must be blank or 1 to 1440 minutes.")
+        if self.max_current_amps is not None and (
+            isinstance(self.max_current_amps, bool)
+            or not isinstance(self.max_current_amps, (int, float))
+            or not math.isfinite(self.max_current_amps)
+            or not 0 < self.max_current_amps <= 16
+        ):
+            raise ValueError("Current limit must be blank or above 0 and at most 16 amps.")
         if (
             not isinstance(self.paused_windows, tuple)
             or len(self.paused_windows) != WINDOW_COUNT
@@ -310,8 +319,8 @@ def load_zones(path: Path) -> list[Zone]:
 
 
 def decode_zones(data: object) -> list[Zone]:
-    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in range(1, 13):
-        raise ValueError("Unsupported settings format; expected version 1 through 12.")
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in range(1, 14):
+        raise ValueError("Unsupported settings format; expected version 1 through 13.")
     records = data.get("zones")
     if not isinstance(records, list):
         raise ValueError("Settings must contain a list of zones.")
@@ -355,6 +364,8 @@ def decode_zones(data: object) -> list[Zone]:
                 expected_fields.add("continuous_schedule")
             if data["version"] >= 11:
                 expected_fields.add("random_routine")
+            if data["version"] >= 13:
+                expected_fields.add("max_current_amps")
             if set(record) != expected_fields:
                 raise ValueError("Zone settings contain unexpected or missing fields.")
             if not isinstance(record["schedule"], list):
@@ -394,6 +405,7 @@ def decode_zones(data: object) -> list[Zone]:
             max_manual_minutes=record["max_manual_minutes"] if data["version"] >= 8 else None,
             continuous_reminder_minutes=record["continuous_reminder_minutes"] if data["version"] >= 9 else None,
             continuous_schedule=record["continuous_schedule"] if data["version"] >= 10 else False,
+            max_current_amps=record["max_current_amps"] if data["version"] >= 13 else None,
             random_routine=RandomRoutine(**random_data) if random_data is not None else RandomRoutine(),
         ))
     validate_zones(zones)
@@ -408,7 +420,7 @@ def save_zones(path: Path, zones: list[Zone]) -> None:
 def encode_zones(zones: list[Zone]) -> dict[str, object]:
     validate_zones(zones)
     return {
-        "version": 12 if len(zones) == 24 else 11,
+        "version": 13,
         "zones": [
             {
                 "name": zone.name.strip(),
@@ -420,6 +432,7 @@ def encode_zones(zones: list[Zone]) -> dict[str, object]:
                 "max_manual_minutes": zone.max_manual_minutes,
                 "continuous_reminder_minutes": zone.continuous_reminder_minutes,
                 "continuous_schedule": zone.continuous_schedule,
+                "max_current_amps": zone.max_current_amps,
                 "random_routine": {
                     "enabled": zone.random_routine.enabled,
                     "start": zone.random_routine.start,

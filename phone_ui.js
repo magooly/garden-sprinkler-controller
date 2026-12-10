@@ -679,6 +679,7 @@ let historyAvailable = false;
 let historyFiltersAvailable = false;
 const durations = new Map();
 const reminderDrafts = new Map();
+const currentLimitDrafts = new Map();
 const randomDrafts = new Map();
 
 openTapo.addEventListener("click", () => {
@@ -1046,6 +1047,7 @@ function renderStatus(status) {
   backToZones.classList.toggle("hidden", selectedChannel === null && !historyView && !tapoView);
   const focused = document.activeElement;
   const reminderSettingsOpen = channels.querySelector(".reminder-settings")?.open === true;
+  const currentLimitSettingsOpen = channels.querySelector(".current-limit-settings")?.open === true;
   const randomSettingsOpen = channels.querySelector(".random-settings")?.open === true;
   const focusRandomField = focused?.dataset.randomField;
   const focusTile = focused?.dataset.zoneChannel;
@@ -1586,6 +1588,61 @@ function renderStatus(status) {
       reminderTitle.textContent = "Reminder settings";
       reminderSettings.append(reminderTitle, reminderControls);
       card.append(reminderSettings);
+      if (zone.tapo?.assigned) {
+        const limitControls = document.createElement("div");
+        limitControls.className = "duration-controls reminder-controls";
+        const limitLabel = document.createElement("label");
+        limitLabel.textContent = "Stop above (amps, blank = off)";
+        limitLabel.htmlFor = `current-limit-${zone.channel}`;
+        const limitInput = document.createElement("input");
+        limitInput.id = limitLabel.htmlFor;
+        limitInput.type = "text";
+        limitInput.inputMode = "decimal";
+        limitInput.maxLength = 5;
+        limitInput.dataset.durationChannel = `current-limit-${zone.channel}`;
+        limitInput.value = currentLimitDrafts.has(zone.channel)
+          ? currentLimitDrafts.get(zone.channel) : String(zone.max_current_amps ?? "");
+        limitInput.disabled = Boolean(status.fault || zone.available === false);
+        limitInput.addEventListener("input", () => currentLimitDrafts.set(zone.channel, limitInput.value));
+        const saveLimit = document.createElement("button");
+        saveLimit.type = "button";
+        saveLimit.className = "quiet";
+        saveLimit.textContent = "Save current limit";
+        saveLimit.disabled = limitInput.disabled;
+        saveLimit.addEventListener("click", async () => {
+          const raw = limitInput.value.trim();
+          if (raw && (!/^[0-9]{1,2}(\.[0-9]{1,2})?$/.test(raw) || Number(raw) <= 0 || Number(raw) > 16)) {
+            showNotice("Current limit must be blank or above 0 and at most 16 amps.");
+            return;
+          }
+          try {
+            const result = await request("/api/current-limit", {
+              method: "POST",
+              body: JSON.stringify({channel: zone.channel, amps: raw ? Number(raw) : null, revision: status.revision}),
+            });
+            currentLimitDrafts.delete(zone.channel);
+            renderStatus(result.status);
+            showNotice(raw
+              ? `Current limit saved. While running, readings above ${Number(raw)} A on two consecutive checks stop this station with a fault to retry. This is supervision, not electrical protection.`
+              : "Current limit removed.");
+          } catch (error) {
+            showNotice(`Cannot save current limit: ${error.message}`);
+          }
+        });
+        const limitHelp = document.createElement("p");
+        limitHelp.className = "channel-state";
+        limitHelp.textContent = zone.max_current_amps
+          ? `Current limit: stops above ${zone.max_current_amps} A sustained over two checks (about a minute). The P110M plug itself is rated 10 A.`
+          : "No current limit. The P110M plug itself is rated 10 A.";
+        limitControls.append(limitLabel, limitInput, saveLimit);
+        const limitSettings = document.createElement("details");
+        limitSettings.className = "reminder-settings current-limit-settings";
+        limitSettings.open = currentLimitSettingsOpen;
+        const limitTitle = document.createElement("summary");
+        limitTitle.textContent = "Current limit settings";
+        limitSettings.append(limitTitle, limitHelp, limitControls);
+        card.append(limitSettings);
+      }
       if (zone.tapo) {
         const connection = document.createElement("p");
         connection.className = "channel-state";

@@ -421,7 +421,7 @@ class ServiceTests(unittest.TestCase):
             "command": "save", "revision": service.revision,
             "settings": encode_zones(zones),
         })
-        self.assertEqual(encode_zones(load_zones(self.path))["version"], 11)
+        self.assertEqual(encode_zones(load_zones(self.path))["version"], 13)
         service.dispatch({"command": "manual", "channel": 15})
         self.assertTrue(secondary.states[7])
         deadline = service.controller.runs[15].deadline
@@ -682,6 +682,63 @@ class SolarGateServiceTests(unittest.TestCase):
         }), encoding="utf-8")
         with self.assertRaises(ValueError):
             Service(self.path, self.device)
+
+
+class CurrentLimitServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(self.directory) / "settings.json"
+        self.device = FakeDevice()
+        save_zones(self.path, default_zones())
+        save_rain_pause(self.path, False)
+
+    def test_sustained_overcurrent_stops_and_latches_a_station_fault(self) -> None:
+        secondary = FakeDevice()
+        secondary.host = "192.0.2.2"
+        service = Service(self.path, self.device, secondary)
+        zones = list(service.controller.zones)
+        zones[8] = replace(zones[8], max_current_amps=11)
+        service.dispatch({"command": "save", "revision": service.revision,
+                          "settings": encode_zones(zones)})
+
+        class Guard:
+            watched: dict[int, float] = {}
+            pending: dict[int, tuple[float, float]] = {}
+
+            def set_watch(self, limits):
+                self.watched = limits
+
+            def poll_due(self):
+                pass
+
+            def trips(self):
+                tripped, self.pending = self.pending, {}
+                return tripped
+
+        service.current_guard = guard = Guard()
+        service.current_tick()
+        self.assertEqual(guard.watched, {})  # nothing running yet
+        service.dispatch({"command": "manual", "channel": 8})
+        self.assertTrue(secondary.states[0])
+        service.current_tick()
+        self.assertEqual(guard.watched, {8: 11.0})
+        guard.pending = {8: (12.43, 11.0)}
+        service.current_tick()
+        self.assertFalse(secondary.states[0])
+        self.assertNotIn(8, service.controller.runs)
+        fault = service.controller.channel_faults[8]
+        self.assertIn("12.43 A", fault)
+        self.assertIn("11 A limit", fault)
+        with self.assertRaises(ValueError):
+            service.dispatch({"command": "manual", "channel": 8})
+        service.dispatch({"command": "retry_station", "channel": 8})
+        service.dispatch({"command": "manual", "channel": 8})
+        self.assertTrue(secondary.states[0])
+        # A trip for a station that already stopped is ignored.
+        service.dispatch({"command": "stop", "channel": 8})
+        guard.pending = {8: (12.0, 11.0)}
+        service.current_tick()
+        self.assertNotIn(8, service.controller.channel_faults)
 
 
 class SocketTests(unittest.TestCase):

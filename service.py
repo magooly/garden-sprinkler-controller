@@ -29,6 +29,7 @@ from waveshare_relay import DEFAULT_HOST, DEFAULT_PORT, RelayBoards, WaveshareRe
 from timetable_profiles import TimetableProfiles
 from tapo_plugs import TapoRelays, mapping_path
 from tapo_details import TapoDetails
+from current_guard import CurrentGuard
 from sungrow_inverter import (
     GATE_KEYS, GateConfig, InverterMonitor, encode_config, inverter_path,
     load_config as load_inverter_config,
@@ -93,6 +94,10 @@ class Service:
         self.controller.operation_held = restore_held
         self.fault = ""
         self.inverter: InverterMonitor | None = None
+        self.current_guard = (
+            CurrentGuard(self.relay.plugs, self.relay.credentials)
+            if isinstance(self.relay, TapoRelays) and self.relay.credentials is not None else None
+        )
         if inverter_path(config).exists():
             inverter_config = load_inverter_config(inverter_path(config))
             for gate in inverter_config.gates:
@@ -147,6 +152,28 @@ class Service:
                     self.controller.clear_inhibit(channel, datetime.now())
         except (OSError, RuntimeError, ExceptionGroup) as error:
             self.fail(error)
+
+    def current_tick(self) -> None:
+        guard = self.current_guard
+        if guard is None or self.controller.closed:
+            return
+        zones = self.controller.zones
+        guard.set_watch({
+            channel: float(zones[channel].max_current_amps)
+            for channel in self.controller.runs
+            if channel >= 8 and zones[channel].max_current_amps is not None
+        })
+        guard.poll_due()
+        for channel, (amps, limit) in guard.trips().items():
+            if channel in self.controller.channel_faults or channel not in self.controller.runs:
+                continue
+            message = (f"Stopped: drew {amps:.2f} A, above this station's {limit:g} A limit. "
+                       "Check the appliance; Retry station confirms OFF.")
+            try:
+                self.relay.set_relay(channel, False)
+            except (OSError, ValueError) as error:
+                message += f" OFF not confirmed: {error}"
+            self.controller.fail_station(channel, OSError(message))
 
     def status(self) -> dict[str, object]:
         controller = self.controller
@@ -608,6 +635,7 @@ def serve(
                     if not service.restore_restart_required:
                         service.tapo_details.sample_due()
                     service.solar_tick()
+                    service.current_tick()
                     service.tick()
                     if isinstance(service.relay, TapoRelays) and service.relay.hot_water is not None:
                         service.relay.hot_water.reconcile()

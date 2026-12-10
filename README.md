@@ -679,6 +679,27 @@ stations must have an assigned output device. Remove a station's gate with
 `ungate 17`, or everything with `unassign`, while the controller is stopped.
 The settings live beside the main settings file in `settings.json.sungrow.json`.
 
+## Optional per-station current limits (Tapo stations)
+
+Each Tapo-backed station can have a **current limit in amps**, edited on the
+station's card in the phone app under **Current limit settings** (blank = off,
+up to 16 A). While the station is running, the controller reads the plug's
+current about every 20 seconds; two consecutive readings above the limit stop
+the station and latch a station fault with the reason (for example "Stopped:
+drew 12.43 A, above this station's 11 A limit"), shown on the station card and
+recorded in history. **Retry station** confirms OFF before it can start again;
+other stations are unaffected.
+
+This is load supervision, not electrical protection: detection takes tens of
+seconds and depends on the plug answering over the LAN. Breakers, fuses and
+the plug's own protection remain the only fast overcurrent devices. The P110M
+plug itself is rated 10 A — a limit above that exceeds the plug's rating. An
+unreadable plug neither trips nor resets the count: unknown current is not
+treated as a breach. Brief motor inrush at start-up does not trip the limit
+because a single high reading is never enough. Garden stations 1-8 switch
+through the Waveshare relay board, which measures nothing, so they cannot
+have current limits without added metering hardware.
+
 ## Optional phone control over Tailscale
 
 The optional phone interface lets you check channel status, start a manual
@@ -1352,6 +1373,8 @@ The UI and scheduling code use the `RelayBackend` protocol in
   five-minute measurements.
 - [sungrow_inverter.py](sungrow_inverter.py): read-only Sungrow Modbus TCP
   reader, generation-gate hysteresis and setup command.
+- [current_guard.py](current_guard.py): per-station current supervision for
+  running Tapo stations.
 - [energy_ledger.py](energy_ledger.py): permanent yearly counter totals, tariff
   accounting and validated backup checkpoints.
 - [activity_history.py](activity_history.py): bounded event history and selectable
@@ -1384,7 +1407,7 @@ service, Tapo, phone and backup suites below do not need a graphical display:
   test_tapo_details test_tapo_details_service test_tapo_samples \
   test_tapo_timeline test_phone_server test_system_backup test_continuous_schedule \
   test_activity_history test_history_display test_timetable_profiles test_schedule_overview \
-  test_sungrow_inverter
+  test_sungrow_inverter test_current_guard
 ```
 
 Tests cover validation, configuration round-trips and failure preservation,

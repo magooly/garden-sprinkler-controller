@@ -73,6 +73,35 @@ class PhoneServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "solar_gate", **remove})
 
+    def test_current_limit_requires_auth_tapo_plug_and_valid_amps(self):
+        from controller import decode_zones
+        body = {"channel": 8, "amps": 9.5, "revision": "revision-1"}
+        self.assertEqual(self.request("POST", "/api/current-limit", body)[0], 401)
+        cookie, csrf = self.login()
+        current = service_status()
+        current.update({"settings": encode_zones(default_zones(16)), "channel_count": 16,
+                        "tapo": [{"channel": 8, "assigned": True, "off_peak": False},
+                                 {"channel": 9, "assigned": False}]})
+        self.mock_exchange.return_value = current
+        self.assertEqual(self.request("POST", "/api/current-limit", body, cookie)[0], 403)
+        for invalid in ({"channel": 9}, {"channel": 2}, {"amps": 0}, {"amps": 16.5},
+                        {"amps": "9"}, {"amps": True}, {"revision": "stale"}):
+            with self.subTest(invalid=invalid):
+                self.assertEqual(self.request("POST", "/api/current-limit",
+                                              {**body, **invalid}, cookie, csrf)[0], 400)
+        self.mock_exchange.reset_mock()
+        self.assertEqual(self.request("POST", "/api/current-limit", body, cookie, csrf)[0], 200)
+        saved = decode_zones(self.mock_exchange.call_args.args[1]["settings"])
+        self.assertEqual(saved[8].max_current_amps, 9.5)
+        current["settings"] = encode_zones(saved)
+        self.assertEqual(self.request("POST", "/api/current-limit",
+                                      {**body, "amps": None}, cookie, csrf)[0], 200)
+        saved = decode_zones(self.mock_exchange.call_args.args[1]["settings"])
+        self.assertIsNone(saved[8].max_current_amps)
+        code, status_result, _ = self.request("GET", "/api/status", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("max_current_amps", status_result["status"]["channels"][8])
+
     def test_status_reports_solar_holds_and_rejects_invalid_hold_lists(self):
         cookie, _ = self.login()
         data = service_status()

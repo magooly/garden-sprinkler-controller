@@ -15,6 +15,7 @@ from controller import (
     RandomRoutine,
     Zone,
     copy_day_times,
+    decode_zones,
     default_zones,
     encode_zones,
     load_zones,
@@ -469,7 +470,7 @@ class PersistenceTests(unittest.TestCase):
                            continuous_reminder_minutes=30)
         save_zones(self.path, zones)
         self.assertEqual(load_zones(self.path), zones)
-        self.assertEqual(json.loads(self.path.read_text())["version"], 11)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 13)
 
     def test_invalid_save_preserves_file(self) -> None:
         zones = default_zones()
@@ -555,7 +556,7 @@ class PersistenceTests(unittest.TestCase):
             self.assertEqual(zone.schedule, (tuple(row) + ("",) * 4,) * 7)
         self.assertEqual(self.path.read_text(), original)
         save_zones(self.path, zones)
-        self.assertEqual(json.loads(self.path.read_text())["version"], 11)
+        self.assertEqual(json.loads(self.path.read_text())["version"], 13)
         self.assertEqual(load_zones(self.path), zones)
 
     def test_version_three_settings_migrate_with_unpaused_windows(self) -> None:
@@ -563,6 +564,7 @@ class PersistenceTests(unittest.TestCase):
         data["version"] = 3
         for zone in data["zones"]:
             del zone["random_routine"]
+            del zone["max_current_amps"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
             del zone["max_manual_minutes"]
@@ -580,6 +582,7 @@ class PersistenceTests(unittest.TestCase):
         data["version"] = 4
         for zone in data["zones"]:
             del zone["random_routine"]
+            del zone["max_current_amps"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
             del zone["max_manual_minutes"]
@@ -597,6 +600,7 @@ class PersistenceTests(unittest.TestCase):
             data["version"] = version
             for record in data["zones"]:
                 del record["random_routine"]
+                del record["max_current_amps"]
                 del record["continuous_schedule"]
                 del record["continuous_reminder_minutes"]
                 del record["max_manual_minutes"]
@@ -610,6 +614,7 @@ class PersistenceTests(unittest.TestCase):
         data["version"] = 7
         for zone in data["zones"]:
             del zone["random_routine"]
+            del zone["max_current_amps"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
             del zone["max_manual_minutes"]
@@ -622,6 +627,7 @@ class PersistenceTests(unittest.TestCase):
         data["version"] = 8
         for zone in data["zones"]:
             del zone["random_routine"]
+            del zone["max_current_amps"]
             del zone["continuous_schedule"]
             del zone["continuous_reminder_minutes"]
         self.path.parent.mkdir(exist_ok=True)
@@ -633,6 +639,7 @@ class PersistenceTests(unittest.TestCase):
         data["version"] = 10
         for zone in data["zones"]:
             del zone["random_routine"]
+            del zone["max_current_amps"]
         self.path.parent.mkdir(exist_ok=True)
         self.path.write_text(json.dumps(data))
         self.assertTrue(all(not zone.random_routine.enabled for zone in load_zones(self.path)))
@@ -1369,6 +1376,28 @@ class SolarInhibitTests(unittest.TestCase):
         for channel, reason in ((controller.master_channel, "x"), (99, "x"), ("8", "x"), (8, ""), (8, 5)):
             with self.subTest(channel=channel, reason=reason), self.assertRaises(ValueError):
                 controller.set_inhibit(channel, reason)
+
+
+class CurrentLimitSettingTests(unittest.TestCase):
+    def test_round_trip_and_validation(self):
+        zones = default_zones(16)
+        zones[8] = replace(zones[8], max_current_amps=9.5)
+        zones[9] = replace(zones[9], max_current_amps=11)
+        decoded = decode_zones(encode_zones(zones))
+        self.assertEqual(decoded[8].max_current_amps, 9.5)
+        self.assertEqual(decoded[9].max_current_amps, 11)
+        self.assertIsNone(decoded[0].max_current_amps)
+        for invalid in (0, -1, 16.5, True, float("nan"), "11"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                Zone("Test", max_current_amps=invalid).validate()
+
+    def test_older_settings_versions_default_to_no_limit(self):
+        data = encode_zones(default_zones())
+        data["version"] = 11
+        for zone in data["zones"]:
+            del zone["max_current_amps"]
+        decoded = decode_zones(data)
+        self.assertTrue(all(zone.max_current_amps is None for zone in decoded))
 
 
 if __name__ == "__main__":
