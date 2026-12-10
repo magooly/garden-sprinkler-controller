@@ -22,14 +22,17 @@ import time
 
 from controller import (
     Controller, Zone, decode_zones, default_zones, encode_zones, load_rain_pause, load_zones,
-    next_scheduled_start, save_rain_pause, save_zones,
+    next_scheduled_start, save_rain_pause, save_zones, _save_json,
 )
 from activity_history import ActivityHistory
 from waveshare_relay import DEFAULT_HOST, DEFAULT_PORT, RelayBoards, WaveshareRelays
 from timetable_profiles import TimetableProfiles
 from tapo_plugs import TapoRelays, mapping_path
 from tapo_details import TapoDetails
-from sungrow_inverter import InverterMonitor, inverter_path, load_config as load_inverter_config
+from sungrow_inverter import (
+    GATE_KEYS, GateConfig, InverterMonitor, encode_config, inverter_path,
+    load_config as load_inverter_config,
+)
 
 import sqlite3
 import system_backup
@@ -92,14 +95,10 @@ class Service:
         self.inverter: InverterMonitor | None = None
         if inverter_path(config).exists():
             inverter_config = load_inverter_config(inverter_path(config))
-            gate = inverter_config.gate
-            if gate is not None:
-                if gate.channel not in self.controller.available_channels:
-                    raise ValueError("The solar gate station has no assigned output device.")
-                if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None and gate.channel == 15:
-                    raise ValueError("The solar gate cannot control the isolated hot-water station.")
+            for gate in inverter_config.gates:
+                self._check_gate_station(gate.channel)
             self.inverter = InverterMonitor(inverter_config)
-            # Decide the gate before the first tick so a restart cannot run the station at night.
+            # Decide the gates before the first tick so a restart cannot run the stations at night.
             self.inverter.poll_now()
         if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None:
             self.relay.hot_water.activity = self.history.record
@@ -127,19 +126,25 @@ class Service:
         except (OSError, RuntimeError, ExceptionGroup) as error:
             self.fail(error)
 
+    def _check_gate_station(self, channel: int) -> None:
+        if channel not in self.controller.available_channels or channel < 8:
+            raise ValueError("The solar gate station has no assigned output device.")
+        if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None and channel == 15:
+            raise ValueError("The solar gate cannot control the isolated hot-water station.")
+
     def solar_tick(self) -> None:
         if self.inverter is None or self.controller.closed:
             return
         self.inverter.poll_due()
-        state = self.inverter.gate_state()
-        if state is None:
-            return
-        channel, active = state
+        states = self.inverter.gate_states()
         try:
-            if active and channel not in self.controller.inhibited:
-                self.controller.set_inhibit(channel, "Solar hold: the inverter is not generating.")
-            elif not active and channel in self.controller.inhibited:
-                self.controller.clear_inhibit(channel, datetime.now())
+            for channel, active in states.items():
+                if active and channel not in self.controller.inhibited:
+                    self.controller.set_inhibit(channel, "Solar hold: the inverter is not generating.")
+            # Only the solar gate uses holds; release stations it no longer gates.
+            for channel in list(self.controller.inhibited):
+                if not states.get(channel, False):
+                    self.controller.clear_inhibit(channel, datetime.now())
         except (OSError, RuntimeError, ExceptionGroup) as error:
             self.fail(error)
 
@@ -232,7 +237,7 @@ class Service:
                            "value": fault or "No recorded command fault; not a live connectivity/electrical test"})
         if self.inverter is not None:
             inverter = self.inverter.status()
-            reading, gate = inverter["reading"], inverter["gate"]
+            reading = inverter["reading"]
             if inverter["read_error"]:
                 value = f"Unavailable: {inverter['read_error']}"
             elif isinstance(reading, dict):
@@ -240,7 +245,7 @@ class Service:
                          f"today {reading['daily_yield_kwh']} kWh; read {inverter['updated']}")
             else:
                 value = "No reading yet"
-            if isinstance(gate, dict):
+            for gate in inverter["gates"]:
                 value += (f"; solar hold on station {gate['channel'] + 1}: "
                           + ("undecided" if gate["active"] is None else "ACTIVE" if gate["active"] else "clear"))
             checks.append({"label": f"Sungrow inverter ({inverter['host']})", "value": value})
@@ -272,11 +277,48 @@ class Service:
             if self.inverter is None:
                 return {"configured": False}
             result = self.inverter.status()
-            gate = result["gate"]
-            if isinstance(gate, dict):
+            for gate in result["gates"]:
                 gate["station_name"] = self.controller.zones[gate["channel"]].name
                 gate["holding"] = gate["channel"] in self.controller.inhibited
+            result["eligible_channels"] = sorted(
+                channel for channel in self.controller.available_channels
+                if channel >= 8 and channel != self.controller.master_channel
+                and not (isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None and channel == 15)
+            )
             return result
+        if command == "solar_gate":
+            if self.inverter is None:
+                raise ValueError("Assign the inverter with sungrow_inverter.py first, then restart the controller.")
+            action, channel = request.get("action"), request.get("channel")
+            if action not in ("set", "remove") or type(channel) is not int:
+                raise ValueError("Choose a station and whether to set or remove its solar gate.")
+            current = next((gate for gate in self.inverter.config.gates if gate.channel == channel), None)
+            expected = request.get("expected")
+            if expected != (None if current is None else {key: getattr(current, key) for key in GATE_KEYS}):
+                raise ValueError("Solar hold settings changed elsewhere; refresh the inverter view before saving.")
+            if action == "set":
+                self._check_gate_station(channel)
+                gate = GateConfig(channel, *(request.get(key) for key in GATE_KEYS))
+                updated = self.inverter.apply_gate(gate)
+            else:
+                updated = self.inverter.remove_gate(channel)
+            try:
+                _save_json(inverter_path(self.config), encode_config(updated))
+            except OSError as error:
+                # Revert the live change so memory matches the stored settings.
+                if current is not None:
+                    self.inverter.apply_gate(current)
+                else:
+                    self.inverter.remove_gate(channel)
+                raise ValueError(f"Solar hold settings were not saved: {error}") from None
+            self.history.record(
+                channel, self.controller.zones[channel].name,
+                "SOLAR GATE SET" if action == "set" else "SOLAR GATE REMOVED",
+                f"Holds below {gate.off_below_watts} W for {gate.off_hold_minutes} min; "
+                f"releases above {gate.resume_above_watts} W for {gate.resume_hold_minutes} min"
+                if action == "set" else "Station no longer follows the inverter",
+            )
+            return self.dispatch({"command": "inverter_status"})
         if command == "system_health":
             return self.system_health()
         if command == "tapo_details":

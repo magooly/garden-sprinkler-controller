@@ -63,11 +63,23 @@
         <dl id="health-checks"></dl>
       </dialog>
       <dialog id="inverter-dialog" aria-labelledby="inverter-heading">
-        <h2 id="inverter-heading">Solar inverter (read-only)</h2>
+        <h2 id="inverter-heading">Solar inverter</h2>
         <button id="inverter-close" class="quiet" type="button">Close inverter</button>
         <button id="inverter-refresh" class="quiet" type="button">Refresh inverter</button>
         <p id="inverter-status" role="status"></p>
         <dl id="inverter-checks"></dl>
+        <section id="gate-panel" class="hidden" aria-labelledby="gate-heading">
+          <h3 id="gate-heading">Stations following the inverter</h3>
+          <p>Listed stations are stopped and cannot start while the inverter is not generating.
+             Changes apply without a restart; hold timers still apply before any change of state.</p>
+          <div id="gate-list"></div>
+          <form id="gate-add-form" class="hidden">
+            <label for="gate-add-station">Add a station</label>
+            <select id="gate-add-station"></select>
+            <button id="gate-add" class="quiet" type="submit">Follow the inverter</button>
+          </form>
+          <p id="gate-status" role="status"></p>
+        </section>
       </dialog>
       <section id="tapo-panel" class="panel hidden" aria-labelledby="tapo-heading">
         <h2 id="tapo-heading">Tapo readings and estimated costs</h2>

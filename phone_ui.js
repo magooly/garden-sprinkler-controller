@@ -59,58 +59,182 @@ document.querySelector("#inverter-close").addEventListener("click", () => { inve
 document.querySelector("#inverter-refresh").addEventListener("click", loadInverter);
 document.querySelector("#open-inverter").addEventListener("click", () => { inverterDialog.showModal(); loadInverter(); });
 
+const GATE_FIELDS = [
+  ["off_below_watts", "Hold below (watts)"],
+  ["off_hold_minutes", "Hold after (minutes)"],
+  ["resume_above_watts", "Release above (watts)"],
+  ["resume_hold_minutes", "Release after (minutes)"],
+];
+
 async function loadInverter() {
   const id = ++inverterRequestId;
   const status = document.querySelector("#inverter-status");
-  const checks = document.querySelector("#inverter-checks");
-  checks.replaceChildren();
+  document.querySelector("#inverter-checks").replaceChildren();
   status.textContent = "Reading inverter status...";
   try {
     const {inverter} = await request("/api/inverter");
     if (id !== inverterRequestId || !inverterDialog.open) return;
-    if (!inverter.configured) {
-      status.textContent = "No inverter is configured. Run sungrow_inverter.py assign on the controller, then restart the service.";
-      return;
-    }
-    status.textContent = inverter.read_error
-      ? `Unavailable: ${inverter.read_error}`
-        + (inverter.updated ? ` — showing the last reading from ${new Date(inverter.updated).toLocaleString()}` : "")
-      : inverter.updated ? `Read: ${new Date(inverter.updated).toLocaleString()}` : "No reading yet.";
-    const rows = [];
-    const reading = inverter.reading;
-    if (reading) {
-      rows.push(
-        ["Model", `${reading.model} · serial ${reading.serial}`],
-        ["State", reading.state],
-        ["Generating now", `${reading.active_power_watts} W (DC ${reading.dc_power_watts} W)`],
-        ["Today's yield", `${reading.daily_yield_kwh} kWh`],
-        ["Lifetime yield", `${reading.total_yield_kwh} kWh`],
-        ["Solar strings", reading.mppt.map(
-          (string, index) => `MPPT${index + 1}: ${string.voltage_v} V, ${string.current_a} A`,
-        ).join(" · ")],
-        ["Grid", `${reading.grid_voltage_v} V · ${reading.grid_frequency_hz} Hz`],
-        ["Internal temperature", `${reading.internal_temperature_c} °C`],
-      );
-    }
-    rows.push(["Connection", `${inverter.host}:${inverter.port}, unit ${inverter.unit_id}`]);
-    const gate = inverter.gate;
-    rows.push(["Solar hold", !gate
-      ? "Not configured — no station is held off without generation."
-      : `Station ${gate.channel + 1} (${gate.station_name}): `
-        + (gate.active === null ? "undecided" : gate.active ? "HELD OFF — the inverter is not generating" : "clear — operation allowed")
-        + `. Holds below ${gate.off_below_watts} W for ${gate.off_hold_minutes} min; `
-        + `releases above ${gate.resume_above_watts} W for ${gate.resume_hold_minutes} min.`]);
-    for (const [label, value] of rows) {
-      const term = document.createElement("dt");
-      term.textContent = label;
-      const detail = document.createElement("dd");
-      detail.textContent = value;
-      checks.append(term, detail);
-    }
+    renderInverter(inverter);
   } catch (error) {
     if (id === inverterRequestId) status.textContent = `Inverter status unavailable: ${error.message}`;
   }
 }
+
+function renderInverter(inverter) {
+  const status = document.querySelector("#inverter-status");
+  const checks = document.querySelector("#inverter-checks");
+  const gatePanel = document.querySelector("#gate-panel");
+  checks.replaceChildren();
+  if (!inverter.configured) {
+    status.textContent = "No inverter is configured. Run sungrow_inverter.py assign on the controller, then restart the service.";
+    gatePanel.classList.add("hidden");
+    return;
+  }
+  status.textContent = inverter.read_error
+    ? `Unavailable: ${inverter.read_error}`
+      + (inverter.updated ? ` — showing the last reading from ${new Date(inverter.updated).toLocaleString()}` : "")
+    : inverter.updated ? `Read: ${new Date(inverter.updated).toLocaleString()}` : "No reading yet.";
+  const rows = [];
+  const reading = inverter.reading;
+  if (reading) {
+    rows.push(
+      ["Model", `${reading.model} · serial ${reading.serial}`],
+      ["State", reading.state],
+      ["Generating now", `${reading.active_power_watts} W (DC ${reading.dc_power_watts} W)`],
+      ["Today's yield", `${reading.daily_yield_kwh} kWh`],
+      ["Lifetime yield", `${reading.total_yield_kwh} kWh`],
+      ["Solar strings", reading.mppt.map(
+        (string, index) => `MPPT${index + 1}: ${string.voltage_v} V, ${string.current_a} A`,
+      ).join(" · ")],
+      ["Grid", `${reading.grid_voltage_v} V · ${reading.grid_frequency_hz} Hz`],
+      ["Internal temperature", `${reading.internal_temperature_c} °C`],
+    );
+  }
+  rows.push(["Connection", `${inverter.host}:${inverter.port}, unit ${inverter.unit_id}`]);
+  for (const [label, value] of rows) {
+    const term = document.createElement("dt");
+    term.textContent = label;
+    const detail = document.createElement("dd");
+    detail.textContent = value;
+    checks.append(term, detail);
+  }
+  renderGates(inverter);
+}
+
+function stationLabel(channel, fallback) {
+  const zone = currentStatus?.channels?.find(item => item.channel === channel);
+  return `Station ${channel + 1} — ${zone?.name || fallback || "Unnamed"}`;
+}
+
+function renderGates(inverter) {
+  const panel = document.querySelector("#gate-panel");
+  const list = document.querySelector("#gate-list");
+  const select = document.querySelector("#gate-add-station");
+  const gateStatus = document.querySelector("#gate-status");
+  panel.classList.remove("hidden");
+  list.replaceChildren();
+  for (const gate of inverter.gates) {
+    const row = document.createElement("form");
+    row.className = "gate-row";
+    const title = document.createElement("h4");
+    title.textContent = stationLabel(gate.channel, gate.station_name);
+    const state = document.createElement("p");
+    state.className = "channel-state";
+    state.textContent = gate.active === null ? "Undecided until the next inverter reading"
+      : gate.active ? "HELD OFF — the inverter is not generating" : "Clear — operation allowed";
+    row.append(title, state);
+    const inputs = {};
+    for (const [key, label] of GATE_FIELDS) {
+      const field = document.createElement("label");
+      field.className = "gate-field";
+      field.append(`${label} `);
+      const input = document.createElement("input");
+      input.type = "text";
+      input.inputMode = "numeric";
+      input.maxLength = 6;
+      input.value = String(gate[key]);
+      input.setAttribute("aria-label", `${label} for ${title.textContent}`);
+      inputs[key] = input;
+      field.append(input);
+      row.append(field);
+    }
+    const save = document.createElement("button");
+    save.className = "quiet";
+    save.type = "submit";
+    save.textContent = "Save thresholds";
+    const remove = document.createElement("button");
+    remove.className = "quiet";
+    remove.type = "button";
+    remove.textContent = "Stop following the inverter";
+    row.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const body = {action: "set", channel: gate.channel, expected: gateExpected(gate)};
+      for (const [key, label] of GATE_FIELDS) {
+        const raw = inputs[key].value.trim();
+        if (!/^\d{1,6}$/.test(raw)) {
+          gateStatus.textContent = `${label} must be a whole number.`;
+          return;
+        }
+        body[key] = Number(raw);
+      }
+      sendGate(body, "Thresholds saved. Hold timers still apply before any change of state.");
+    });
+    remove.addEventListener("click", () => {
+      if (window.confirm(
+        `Stop holding ${title.textContent} when the inverter is not generating?\n\n`
+        + "The station immediately returns to normal schedule and manual control.",
+      )) {
+        sendGate({action: "remove", channel: gate.channel, expected: gateExpected(gate)},
+                 "Removed. The station no longer follows the inverter.");
+      }
+    });
+    row.append(save, remove);
+    list.append(row);
+  }
+  if (!inverter.gates.length) {
+    const empty = document.createElement("p");
+    empty.textContent = "No stations follow the inverter yet.";
+    list.append(empty);
+  }
+  select.replaceChildren();
+  const gated = new Set(inverter.gates.map(gate => gate.channel));
+  for (const channel of inverter.eligible_channels || []) {
+    if (gated.has(channel)) continue;
+    const option = document.createElement("option");
+    option.value = String(channel);
+    option.textContent = stationLabel(channel);
+    select.append(option);
+  }
+  document.querySelector("#gate-add-form").classList.toggle("hidden", !select.options.length);
+}
+
+function gateExpected(gate) {
+  return Object.fromEntries(GATE_FIELDS.map(([key]) => [key, gate[key]]));
+}
+
+async function sendGate(body, message) {
+  const gateStatus = document.querySelector("#gate-status");
+  gateStatus.textContent = "Saving...";
+  try {
+    const {inverter} = await request("/api/solar-gate", {
+      method: "POST", body: JSON.stringify(body),
+    });
+    renderInverter(inverter);
+    gateStatus.textContent = message;
+  } catch (error) {
+    gateStatus.textContent = error.message;
+  }
+}
+
+document.querySelector("#gate-add-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const select = document.querySelector("#gate-add-station");
+  if (!select.value) return;
+  sendGate({
+    action: "set", channel: Number(select.value), expected: null,
+    off_below_watts: 100, off_hold_minutes: 10, resume_above_watts: 300, resume_hold_minutes: 5,
+  }, "Added with default thresholds. Adjust and save below if needed.");
+});
 
 function showYearlyEnergy(years) {
   const target = document.querySelector("#tapo-yearly-energy");
@@ -841,6 +965,9 @@ function signedOut() {
   inverterRequestId += 1;
   inverterDialog.close();
   document.querySelector("#inverter-checks").replaceChildren();
+  document.querySelector("#gate-list").replaceChildren();
+  document.querySelector("#gate-status").textContent = "";
+  document.querySelector("#gate-panel").classList.add("hidden");
   closeTapoGraph();
   resetExitPrompt();
   historyRequestId += 1;

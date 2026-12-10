@@ -592,47 +592,93 @@ class SolarGateServiceTests(unittest.TestCase):
         save_zones(self.path, default_zones())
         save_rain_pause(self.path, False)
 
+    def make_service_with_monitor(self, power: int = 2000):
+        from sungrow_inverter import InverterMonitor, decode_config
+        secondary = FakeDevice()
+        secondary.host = "192.0.2.2"
+        service = Service(self.path, self.device, secondary)
+        config = decode_config({
+            "version": 1, "host": "192.168.0.123", "port": 502, "unit_id": 1,
+            "gates": [{"channel": 8, "off_below_watts": 100, "off_hold_minutes": 10,
+                       "resume_above_watts": 300, "resume_hold_minutes": 5}],
+        })
+        monitor = InverterMonitor(config, reader=lambda: {"active_power_watts": power})
+        monitor.poll_now()
+        service.inverter = monitor
+        return service, secondary
+
     def test_inverter_status_reports_not_configured(self) -> None:
         service = Service(self.path, self.device)
         self.assertEqual(service.dispatch({"command": "inverter_status"}), {"configured": False})
         self.assertEqual(service.status()["inhibited"], {})
+        with self.assertRaises(ValueError):
+            service.dispatch({"command": "solar_gate", "action": "remove", "channel": 8, "expected": None})
 
-    def test_solar_tick_holds_and_releases_the_gated_station(self) -> None:
+    def test_solar_tick_holds_and_releases_gated_stations(self) -> None:
         secondary = FakeDevice()
         secondary.host = "192.0.2.2"
         service = Service(self.path, self.device, secondary)
 
         class Monitor:
-            active = True
+            states = {8: True, 9: True}
 
             def poll_due(self) -> None:
                 pass
 
-            def gate_state(self):
-                return (8, self.active)
+            def gate_states(self):
+                return self.states
 
         service.inverter = monitor = Monitor()
         service.dispatch({"command": "manual", "channel": 8})
         self.assertTrue(secondary.states[0])
         service.solar_tick()
         self.assertFalse(secondary.states[0])
-        self.assertEqual(service.status()["inhibited"],
-                         {"8": "Solar hold: the inverter is not generating."})
+        self.assertEqual(set(service.status()["inhibited"]), {"8", "9"})
         with self.assertRaises(ValueError):
             service.dispatch({"command": "manual", "channel": 8})
-        monitor.active = False
+        # A removed gate releases its hold even while the other stays active.
+        monitor.states = {9: True}
         service.solar_tick()
-        self.assertEqual(service.status()["inhibited"], {})
+        self.assertEqual(set(service.status()["inhibited"]), {"9"})
         service.dispatch({"command": "manual", "channel": 8})
         self.assertTrue(secondary.states[0])
+
+    def test_solar_gate_command_sets_retunes_and_removes_gates(self) -> None:
+        import json
+        from sungrow_inverter import inverter_path, load_config
+        service, _ = self.make_service_with_monitor()
+        current = {"off_below_watts": 100, "off_hold_minutes": 10,
+                   "resume_above_watts": 300, "resume_hold_minutes": 5}
+        with self.assertRaises(ValueError):  # stale expected values
+            service.dispatch({"command": "solar_gate", "action": "set", "channel": 8,
+                              "expected": {**current, "off_below_watts": 1}, **current})
+        with self.assertRaises(ValueError):  # unassigned station
+            service.dispatch({"command": "solar_gate", "action": "set", "channel": 20,
+                              "expected": None, **current})
+        result = service.dispatch({"command": "solar_gate", "action": "set", "channel": 8,
+                                   "expected": current, **{**current, "off_below_watts": 150}})
+        self.assertEqual(result["gates"][0]["off_below_watts"], 150)
+        self.assertEqual(result["gates"][0]["station_name"], service.controller.zones[8].name)
+        self.assertIn(8, result["eligible_channels"])
+        added = service.dispatch({"command": "solar_gate", "action": "set", "channel": 9,
+                                  "expected": None, **current})
+        self.assertEqual([gate["channel"] for gate in added["gates"]], [8, 9])
+        # Live changes are persisted for the next restart.
+        saved = load_config(inverter_path(self.path))
+        self.assertEqual([gate.channel for gate in saved.gates], [8, 9])
+        self.assertEqual(saved.gates[0].off_below_watts, 150)
+        removed = service.dispatch({"command": "solar_gate", "action": "remove", "channel": 9,
+                                    "expected": current})
+        self.assertEqual([gate["channel"] for gate in removed["gates"]], [8])
+        self.assertEqual(len(load_config(inverter_path(self.path)).gates), 1)
 
     def test_startup_rejects_a_gate_on_an_unavailable_station(self) -> None:
         import json
         from sungrow_inverter import inverter_path
         inverter_path(self.path).write_text(json.dumps({
             "version": 1, "host": "192.168.0.123", "port": 502, "unit_id": 1,
-            "gate": {"channel": 8, "off_below_watts": 100, "off_hold_minutes": 10,
-                     "resume_above_watts": 300, "resume_hold_minutes": 5},
+            "gates": [{"channel": 8, "off_below_watts": 100, "off_hold_minutes": 10,
+                       "resume_above_watts": 300, "resume_hold_minutes": 5}],
         }), encoding="utf-8")
         with self.assertRaises(ValueError):
             Service(self.path, self.device)

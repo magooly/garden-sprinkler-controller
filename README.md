@@ -644,29 +644,40 @@ temperature, plus the time of the last successful reading. When the inverter
 is unreachable, the last reading is shown with an explicit unavailable notice;
 System health also gains a Sungrow row.
 
-Optionally, one appliance station (9-24) can be **held off while the inverter
-is not generating**:
+Optionally, appliance stations (9-24) can be **held off while the inverter is
+not generating**. Add one or more stations from the command line, or directly
+in the phone app's Solar inverter view:
 
 ```sh
 .venv/bin/python sungrow_inverter.py gate 17 \
   --off-below 100 --off-hold 10 --resume-above 300 --resume-hold 5
+.venv/bin/python sungrow_inverter.py gate 18   # each station keeps its own thresholds
 ```
 
 The hold is force-off only: when generation stays below `--off-below` watts
 for `--off-hold` minutes (dusk, heavy cloud, inverter shutdown), any run on
-the gated station is stopped and new manual or scheduled starts are rejected
+a gated station is stopped and new manual or scheduled starts are rejected
 with a clear message. When generation stays above `--resume-above` watts for
 `--resume-hold` minutes, the hold clears and a still-active schedule window
 resumes automatically; the hold itself never requests ON. An unreadable
 inverter counts as not generating, so a lost connection fails safe after the
-off hold time. At startup the first reading decides the hold immediately,
+off hold time. At startup the first reading decides the holds immediately,
 before scheduling begins. Generation is measured at the inverter; it is not
 household surplus, and the hold does not prove electrical isolation.
 
-The gate cannot control the isolated off-peak hot-water station, and the gated
-station must have an assigned output device. Remove the gate or the inverter
-with `ungate` or `unassign` while the controller is stopped. The settings live
-beside the main settings file in `settings.json.sungrow.json`.
+In the phone app, the Solar inverter view lists every station following the
+inverter with its hold state. Signed-in users can retune thresholds, stop a
+station following the inverter, or add another assigned appliance station —
+all applied live, persisted for the next restart, and recorded in the
+activity history. A station added while the inverter is dark is held
+immediately; threshold changes never flip a hold instantly, because the hold
+timers still apply. Saves are rejected if another phone changed the same
+station's settings first.
+
+The gates cannot control the isolated off-peak hot-water station, and gated
+stations must have an assigned output device. Remove a station's gate with
+`ungate 17`, or everything with `unassign`, while the controller is stopped.
+The settings live beside the main settings file in `settings.json.sungrow.json`.
 
 ## Optional phone control over Tailscale
 

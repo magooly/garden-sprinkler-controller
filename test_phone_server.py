@@ -39,12 +39,39 @@ class PhoneServerTests(unittest.TestCase):
         cookie, _ = self.login()
         payload = {"configured": True, "host": "192.168.0.123", "port": 502, "unit_id": 1,
                    "reading": {"active_power_watts": 2500}, "read_error": "", "updated": None,
-                   "gate": {"channel": 16, "active": False}}
+                   "gates": [{"channel": 16, "active": False}], "eligible_channels": [8, 16]}
         self.mock_exchange.return_value = payload
         code, result, _ = self.request("GET", "/api/inverter", cookie=cookie)
         self.assertEqual(code, 200)
         self.assertEqual(result["inverter"], payload)
         self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "inverter_status"})
+
+    def test_solar_gate_endpoint_validates_and_forwards(self):
+        thresholds = {"off_below_watts": 100, "off_hold_minutes": 10,
+                      "resume_above_watts": 300, "resume_hold_minutes": 5}
+        body = {"action": "set", "channel": 16, "expected": None, **thresholds}
+        self.assertEqual(self.request("POST", "/api/solar-gate", body)[0], 401)
+        cookie, csrf = self.login()
+        self.assertEqual(self.request("POST", "/api/solar-gate", body, cookie)[0], 403)
+        for invalid in (
+            {**body, "channel": 7},
+            {**body, "off_below_watts": "100"},
+            {**body, "action": "toggle"},
+            {**body, "expected": {"off_below_watts": 100}},
+            {"action": "remove", "channel": 16, "expected": None, **thresholds},
+            {k: v for k, v in body.items() if k != "off_hold_minutes"},
+        ):
+            self.assertEqual(self.request("POST", "/api/solar-gate", invalid, cookie, csrf)[0], 400)
+        self.mock_exchange.return_value = {"configured": True, "gates": []}
+        code, result, _ = self.request("POST", "/api/solar-gate", body, cookie, csrf)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["inverter"], {"configured": True, "gates": []})
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "solar_gate", **body})
+        self.mock_exchange.reset_mock()
+        remove = {"action": "remove", "channel": 16, "expected": thresholds}
+        code, _, _ = self.request("POST", "/api/solar-gate", remove, cookie, csrf)
+        self.assertEqual(code, 200)
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "solar_gate", **remove})
 
     def test_status_reports_solar_holds_and_rejects_invalid_hold_lists(self):
         cookie, _ = self.login()

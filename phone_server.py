@@ -364,7 +364,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
         if path not in ("/api/login", "/api/logout", "/api/command", "/api/restore", "/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine",
-                        "/api/backup", "/api/backup-preview", "/api/tapo-rate"):
+                        "/api/backup", "/api/backup-preview", "/api/tapo-rate", "/api/solar-gate"):
             self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return
         try:
@@ -398,6 +398,33 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                     f"{SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
                 )},
             )
+            return
+        if path == "/api/solar-gate":
+            try:
+                thresholds = ("off_below_watts", "off_hold_minutes", "resume_above_watts", "resume_hold_minutes")
+                action = body.get("action")
+                if action not in ("set", "remove") or set(body) != (
+                    {"action", "channel", "expected", *thresholds} if action == "set"
+                    else {"action", "channel", "expected"}
+                ):
+                    raise ValueError("Choose a station and complete solar hold settings.")
+                if type(body["channel"]) is not int or body["channel"] not in range(8, 24):
+                    raise ValueError("Choose an appliance station from 9 to 24.")
+                for key in thresholds if action == "set" else ():
+                    if type(body[key]) is not int or not 0 <= body[key] <= 100_000:
+                        raise ValueError("Solar hold values must be whole numbers.")
+                expected = body["expected"]
+                if expected is not None and (
+                    not isinstance(expected, dict) or set(expected) != set(thresholds)
+                    or any(type(value) is not int for value in expected.values())
+                ):
+                    raise ValueError("Refresh the inverter view before saving.")
+                result = exchange(self.server.service_socket, {"command": "solar_gate", **body})
+                self._send_json(HTTPStatus.OK, {"inverter": result})
+            except ValueError as error:
+                self._error(HTTPStatus.BAD_REQUEST, str(error))
+            except OSError as error:
+                self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
             return
         if path == "/api/tapo-rate":
             try:

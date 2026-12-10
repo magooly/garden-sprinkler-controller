@@ -19,36 +19,45 @@ from waveshare_relay import ModbusDeviceError, ModbusError
 def valid_config() -> dict[str, object]:
     return {
         "version": 1, "host": "192.168.0.123", "port": 502, "unit_id": 1,
-        "gate": {"channel": 16, "off_below_watts": 100, "off_hold_minutes": 10,
-                 "resume_above_watts": 300, "resume_hold_minutes": 5},
+        "gates": [{"channel": 16, "off_below_watts": 100, "off_hold_minutes": 10,
+                   "resume_above_watts": 300, "resume_hold_minutes": 5}],
     }
 
 
 class ConfigTests(unittest.TestCase):
-    def test_round_trip_and_optional_gate(self):
+    def test_round_trip_and_optional_gates(self):
         config = decode_config(valid_config())
         self.assertEqual(config.host, "192.168.0.123")
-        self.assertEqual(config.gate.channel, 16)
+        self.assertEqual(config.gates[0].channel, 16)
         self.assertEqual(decode_config(encode_config(config)), config)
-        bare = decode_config({**valid_config(), "gate": None})
-        self.assertIsNone(bare.gate)
+        bare = decode_config({**valid_config(), "gates": []})
+        self.assertEqual(bare.gates, ())
+        two = decode_config({**valid_config(), "gates": [
+            {"channel": 16, "off_below_watts": 100, "off_hold_minutes": 10,
+             "resume_above_watts": 300, "resume_hold_minutes": 5},
+            {"channel": 8, "off_below_watts": 50, "off_hold_minutes": 5,
+             "resume_above_watts": 200, "resume_hold_minutes": 2},
+        ]})
+        self.assertEqual([gate.channel for gate in two.gates], [8, 16])
         with tempfile.TemporaryDirectory() as directory:
             path = inverter_path(Path(directory) / "settings.json")
             path.write_text(json.dumps(valid_config()), encoding="utf-8")
             self.assertEqual(load_config(path), config)
 
     def test_rejected_configurations(self):
+        gate = dict(valid_config()["gates"][0])
         for change in (
             {"version": 2}, {"host": "8.8.8.8"}, {"host": "127.0.0.1"}, {"host": 5},
             {"port": 0}, {"port": "502"}, {"unit_id": 248}, {"unit_id": True},
-            {"gate": {"channel": 16}}, {"gate": 7},
-            {"gate": {**valid_config()["gate"], "channel": 7}},
-            {"gate": {**valid_config()["gate"], "channel": 24}},
-            {"gate": {**valid_config()["gate"], "off_below_watts": 300}},
-            {"gate": {**valid_config()["gate"], "off_below_watts": -1}},
-            {"gate": {**valid_config()["gate"], "off_hold_minutes": 0}},
-            {"gate": {**valid_config()["gate"], "resume_hold_minutes": 1441}},
-            {"gate": {**valid_config()["gate"], "resume_above_watts": True}},
+            {"gates": {"channel": 16}}, {"gates": [7]}, {"gates": [{"channel": 16}]},
+            {"gates": [gate, gate]},
+            {"gates": [{**gate, "channel": 7}]},
+            {"gates": [{**gate, "channel": 24}]},
+            {"gates": [{**gate, "off_below_watts": 300}]},
+            {"gates": [{**gate, "off_below_watts": -1}]},
+            {"gates": [{**gate, "off_hold_minutes": 0}]},
+            {"gates": [{**gate, "resume_hold_minutes": 1441}]},
+            {"gates": [{**gate, "resume_above_watts": True}]},
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 decode_config({**valid_config(), **change})
@@ -217,26 +226,27 @@ class InverterMonitorTests(unittest.TestCase):
         config = decode_config(valid_config())
         return InverterMonitor(config, reader=reader, clock=lambda: clock[0])
 
-    def test_poll_updates_reading_gate_and_errors(self):
+    def test_poll_updates_reading_gates_and_errors(self):
         clock = [0.0]
         monitor = self.make_monitor([2000, OSError("inverter offline"), 2000], clock)
-        self.assertIsNone(monitor.gate_state())
+        self.assertEqual(monitor.gate_states(), {})
         monitor.poll_now()
-        self.assertEqual(monitor.gate_state(), (16, False))
+        self.assertEqual(monitor.gate_states(), {16: False})
         status = monitor.status()
         self.assertTrue(status["configured"])
         # "error" is reserved by the control-socket reply protocol.
         self.assertNotIn("error", status)
         self.assertEqual(status["reading"]["active_power_watts"], 2000)
         self.assertEqual(status["read_error"], "")
-        self.assertFalse(status["gate"]["active"])
+        self.assertEqual(status["gates"][0]["active"], False)
+        self.assertEqual(status["gates"][0]["channel"], 16)
         clock[0] = 100.0
         monitor.poll_now()
         status = monitor.status()
         self.assertEqual(status["read_error"], "inverter offline")
         # The last good reading is kept for display while unavailable.
         self.assertEqual(status["reading"]["active_power_watts"], 2000)
-        self.assertEqual(monitor.gate_state(), (16, False))
+        self.assertEqual(monitor.gate_states(), {16: False})
         clock[0] = 100.0 + 601
         monitor.poll_now()
         self.assertEqual(monitor.status()["read_error"], "")
@@ -245,27 +255,50 @@ class InverterMonitorTests(unittest.TestCase):
         clock = [0.0]
         monitor = self.make_monitor([2000] + [OSError("offline")] * 3, clock)
         monitor.poll_now()
-        self.assertEqual(monitor.gate_state(), (16, False))
+        self.assertEqual(monitor.gate_states(), {16: False})
         clock[0] = 31.0
         monitor.poll_now()
-        self.assertEqual(monitor.gate_state(), (16, False))
+        self.assertEqual(monitor.gate_states(), {16: False})
         clock[0] = 31.0 + 600
         monitor.poll_now()
-        self.assertEqual(monitor.gate_state(), (16, True))
+        self.assertEqual(monitor.gate_states(), {16: True})
 
-    def test_gateless_monitor_reports_no_gate(self):
-        config = decode_config({**valid_config(), "gate": None})
+    def test_gateless_monitor_reports_no_gates(self):
+        config = decode_config({**valid_config(), "gates": []})
         monitor = InverterMonitor(config, reader=lambda: {"active_power_watts": 500})
         monitor.poll_now()
-        self.assertIsNone(monitor.gate_state())
-        self.assertIsNone(monitor.status()["gate"])
+        self.assertEqual(monitor.gate_states(), {})
+        self.assertEqual(monitor.status()["gates"], [])
+
+    def test_apply_gate_adds_retunes_and_removes_stations_live(self):
+        clock = [0.0]
+        monitor = self.make_monitor([2000, 0], clock)
+        monitor.poll_now()
+        # A station added live is decided immediately by the last reading.
+        updated = monitor.apply_gate(GateConfig(8, 50, 5, 200, 2))
+        self.assertEqual([gate.channel for gate in updated.gates], [8, 16])
+        self.assertEqual(monitor.gate_states(), {8: False, 16: False})
+        # Retuning keeps the hold state and timers; only thresholds change.
+        monitor.apply_gate(GateConfig(16, 150, 15, 400, 8))
+        self.assertEqual(monitor.gate_states(), {16: False, 8: False})
+        status = {gate["channel"]: gate for gate in monitor.status()["gates"]}
+        self.assertEqual(status[16]["off_below_watts"], 150)
+        self.assertEqual(status[8]["resume_above_watts"], 200)
+        clock[0] = 31.0
+        monitor.poll_now()  # 0 W: candidates start, no flip before the holds
+        self.assertEqual(monitor.gate_states(), {8: False, 16: False})
+        removed = monitor.remove_gate(8)
+        self.assertEqual([gate.channel for gate in removed.gates], [16])
+        self.assertEqual(monitor.gate_states(), {16: False})
+        with self.assertRaises(ValueError):
+            monitor.remove_gate(8)
 
     def test_poll_due_rate_limits_background_polls(self):
         clock = [0.0]
         monitor = self.make_monitor([2000, 2000], clock)
         monitor.poll_due()
         monitor.worker.join(2)
-        self.assertEqual(monitor.gate_state(), (16, False))
+        self.assertEqual(monitor.gate_states(), {16: False})
         monitor.poll_due()  # within POLL_SECONDS: no new worker
         self.assertFalse(monitor.worker.is_alive())
         clock[0] = 31.0

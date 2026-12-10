@@ -414,6 +414,12 @@ body.tapo-view #channels {
 #health-dialog::backdrop, #inverter-dialog::backdrop { background: #000a; }
 #health-checks dt, #inverter-checks dt { font-weight: bold; margin-top: 16px; }
 #health-checks dd, #inverter-checks dd { margin: 4px 0; overflow-wrap: anywhere; }
+.gate-row { border: 1px solid #4a5962; border-radius: 8px; padding: 10px; margin: 10px 0; }
+.gate-row h4 { margin: 0 0 4px; }
+.gate-field { display: block; margin: 6px 0; }
+.gate-field input { width: 90px; margin-left: 6px; }
+.gate-row button { margin: 8px 8px 0 0; }
+#gate-add-form select { margin: 0 8px 8px 0; max-width: 100%; }
 #tapo-sample-rows td { padding: 6px; white-space: nowrap; }
 
 .pause-groups {

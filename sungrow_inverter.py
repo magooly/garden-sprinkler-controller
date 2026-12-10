@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import fcntl
 import ipaddress
@@ -71,16 +71,19 @@ class InverterConfig:
     host: str
     port: int = 502
     unit_id: int = 1
-    gate: GateConfig | None = None
+    gates: tuple[GateConfig, ...] = ()
+
+
+GATE_KEYS = ("off_below_watts", "off_hold_minutes", "resume_above_watts", "resume_hold_minutes")
 
 
 def decode_config(data: object) -> InverterConfig:
     if (
-        not isinstance(data, dict) or set(data) != {"version", "host", "port", "unit_id", "gate"}
+        not isinstance(data, dict) or set(data) != {"version", "host", "port", "unit_id", "gates"}
         or type(data["version"]) is not int or data["version"] != 1
     ):
-        raise ValueError("Sungrow settings must contain version 1 with host, port, unit_id and gate.")
-    host, port, unit_id, gate = data["host"], data["port"], data["unit_id"], data["gate"]
+        raise ValueError("Sungrow settings must contain version 1 with host, port, unit_id and gates.")
+    host, port, unit_id, gates = data["host"], data["port"], data["unit_id"], data["gates"]
     if not isinstance(host, str):
         raise ValueError("The inverter host must be a string.")
     address = ipaddress.IPv4Address(host)
@@ -90,29 +93,30 @@ def decode_config(data: object) -> InverterConfig:
         raise ValueError("The inverter TCP port must be between 1 and 65535.")
     if type(unit_id) is not int or not 0 <= unit_id <= 247:
         raise ValueError("The Modbus unit ID must be between 0 and 247.")
-    if gate is not None:
-        if not isinstance(gate, dict) or set(gate) != {
-            "channel", "off_below_watts", "off_hold_minutes", "resume_above_watts", "resume_hold_minutes",
-        }:
-            raise ValueError("The solar gate needs channel, thresholds and hold times.")
-        gate = GateConfig(**gate)
-    return InverterConfig(str(address), port, unit_id, gate)
+    if not isinstance(gates, list):
+        raise ValueError("Solar gates must be a list of station settings.")
+    decoded = []
+    for gate in gates:
+        if not isinstance(gate, dict) or set(gate) != {"channel", *GATE_KEYS}:
+            raise ValueError("Each solar gate needs channel, thresholds and hold times.")
+        decoded.append(GateConfig(**gate))
+    if len({gate.channel for gate in decoded}) != len(decoded):
+        raise ValueError("Each station can only have one solar gate.")
+    return InverterConfig(str(address), port, unit_id, tuple(sorted(decoded, key=lambda gate: gate.channel)))
 
 
 def load_config(path: Path) -> InverterConfig:
     return decode_config(json.loads(path.read_text(encoding="utf-8")))
 
 
+def encode_gate(gate: GateConfig) -> dict[str, int]:
+    return {"channel": gate.channel, **{key: getattr(gate, key) for key in GATE_KEYS}}
+
+
 def encode_config(config: InverterConfig) -> dict[str, object]:
     return {
         "version": 1, "host": config.host, "port": config.port, "unit_id": config.unit_id,
-        "gate": None if config.gate is None else {
-            "channel": config.gate.channel,
-            "off_below_watts": config.gate.off_below_watts,
-            "off_hold_minutes": config.gate.off_hold_minutes,
-            "resume_above_watts": config.gate.resume_above_watts,
-            "resume_hold_minutes": config.gate.resume_hold_minutes,
-        },
+        "gates": [encode_gate(gate) for gate in config.gates],
     }
 
 
@@ -255,17 +259,17 @@ class InverterMonitor:
         self.inverter = SungrowInverter(config.host, config.port, config.unit_id)
         self.reader = self.inverter.read_status if reader is None else reader
         self.clock = clock
-        self.gate = None if config.gate is None else GenerationGate(config.gate)
+        self.gates = {gate.channel: GenerationGate(gate) for gate in config.gates}
         self.lock = threading.Lock()
         self.reading: dict[str, object] | None = None
         self.error = ""
         self.updated: str | None = None
-        self.gate_active: bool | None = None
+        self.last_power: float | None = None
         self.last_poll = float("-inf")
         self.worker: threading.Thread | None = None
 
     def poll_now(self) -> None:
-        """One blocking read; call at startup so the gate is decided before scheduling."""
+        """One blocking read; call at startup so the gates are decided before scheduling."""
         try:
             reading = self.reader()
         except (OSError, ValueError) as exc:
@@ -274,16 +278,16 @@ class InverterMonitor:
                 self.error = str(exc)
         else:
             power = reading["active_power_watts"]
+            if not isinstance(power, (int, float)) or type(power) is bool:
+                power = None
             with self.lock:
                 self.reading = reading
                 self.error = ""
                 self.updated = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        # Only one poll runs at a time, so the gate itself needs no lock.
-        active = None if self.gate is None else self.gate.update(
-            power if isinstance(power, (int, float)) and type(power) is not bool else None, self.clock(),
-        )
         with self.lock:
-            self.gate_active = active
+            for gate in self.gates.values():
+                gate.update(power, self.clock())
+            self.last_power = power
             self.last_poll = self.clock()
 
     def poll_due(self) -> None:
@@ -295,11 +299,40 @@ class InverterMonitor:
             self.worker = threading.Thread(target=self.poll_now, daemon=True)
             self.worker.start()
 
-    def gate_state(self) -> tuple[int, bool] | None:
+    def gate_states(self) -> dict[int, bool]:
+        """Decided holds only; a station is absent until its first reading arrives."""
         with self.lock:
-            if self.config.gate is None or self.gate_active is None:
-                return None
-            return self.config.gate.channel, self.gate_active
+            return {
+                channel: gate.active for channel, gate in self.gates.items() if gate.active is not None
+            }
+
+    def apply_gate(self, gate: GateConfig) -> InverterConfig:
+        """Add or retune one station live; an added gate is decided by the last reading."""
+        with self.lock:
+            existing = self.gates.get(gate.channel)
+            if existing is None:
+                added = GenerationGate(gate)
+                if self.last_poll != float("-inf"):
+                    added.update(self.last_power, self.clock())
+                self.gates[gate.channel] = added
+            else:
+                # Keep the hold state and timers; only the thresholds change.
+                existing.config = gate
+            others = tuple(item for item in self.config.gates if item.channel != gate.channel)
+            self.config = replace(self.config, gates=tuple(sorted(
+                (*others, gate), key=lambda item: item.channel,
+            )))
+            return self.config
+
+    def remove_gate(self, channel: int) -> InverterConfig:
+        with self.lock:
+            if channel not in self.gates:
+                raise ValueError("This station has no solar gate.")
+            del self.gates[channel]
+            self.config = replace(self.config, gates=tuple(
+                gate for gate in self.config.gates if gate.channel != channel
+            ))
+            return self.config
 
     def status(self) -> dict[str, object]:
         with self.lock:
@@ -311,14 +344,10 @@ class InverterMonitor:
                 "reading": None if self.reading is None else dict(self.reading),
                 "read_error": self.error,
                 "updated": self.updated,
-                "gate": None if self.config.gate is None else {
-                    "channel": self.config.gate.channel,
-                    "active": self.gate_active,
-                    "off_below_watts": self.config.gate.off_below_watts,
-                    "off_hold_minutes": self.config.gate.off_hold_minutes,
-                    "resume_above_watts": self.config.gate.resume_above_watts,
-                    "resume_hold_minutes": self.config.gate.resume_hold_minutes,
-                },
+                "gates": [
+                    {**encode_gate(gate.config), "active": gate.active}
+                    for _, gate in sorted(self.gates.items())
+                ],
             }
 
 
@@ -339,7 +368,8 @@ def main() -> None:
     gate.add_argument("--off-hold", type=int, default=10, help="Minutes below the threshold before the hold (default 10)")
     gate.add_argument("--resume-above", type=int, default=300, help="Watts treated as generating again (default 300)")
     gate.add_argument("--resume-hold", type=int, default=5, help="Minutes above the threshold before release (default 5)")
-    commands.add_parser("ungate", help="Remove the solar gate while the controller is stopped")
+    ungate = commands.add_parser("ungate", help="Remove one station's solar gate while the controller is stopped")
+    ungate.add_argument("station", type=int, choices=range(9, 25))
     commands.add_parser("show", help="Show the saved inverter settings")
     commands.add_parser("read", help="Read live inverter data once; no controller required")
     args = parser.parse_args()
@@ -360,20 +390,28 @@ def main() -> None:
             except BlockingIOError:
                 raise ValueError("Stop the controller service before changing inverter settings.") from None
             if args.command == "assign":
-                previous = load_config(path).gate if path.exists() else None
+                previous = load_config(path).gates if path.exists() else ()
                 saved = decode_config(encode_config(InverterConfig(args.host, args.port, args.unit_id, previous)))
                 _save_json(path, encode_config(saved))
                 print("Inverter saved. Restart the controller service to start monitoring.")
             elif args.command == "unassign":
                 path.unlink(missing_ok=True)
-                print("Inverter and solar gate removed. Restart the controller service.")
+                print("Inverter and solar gates removed. Restart the controller service.")
             else:
                 saved = load_config(path)
-                gate_config = None if args.command == "ungate" else GateConfig(
-                    args.station - 1, args.off_below, args.off_hold, args.resume_above, args.resume_hold,
-                )
-                _save_json(path, encode_config(InverterConfig(saved.host, saved.port, saved.unit_id, gate_config)))
-                print("Solar gate removed." if gate_config is None else
+                channel = args.station - 1
+                gates = tuple(gate for gate in saved.gates if gate.channel != channel)
+                if args.command == "ungate":
+                    if len(gates) == len(saved.gates):
+                        raise ValueError("This station has no solar gate.")
+                else:
+                    gates = (*gates, GateConfig(
+                        channel, args.off_below, args.off_hold, args.resume_above, args.resume_hold,
+                    ))
+                updated = decode_config(encode_config(replace(saved, gates=gates)))
+                _save_json(path, encode_config(updated))
+                print(f"Solar gate removed from station {args.station}. Restart the controller service."
+                      if args.command == "ungate" else
                       f"Solar gate saved for station {args.station}. Restart the controller service.")
     except FileNotFoundError:
         parser.exit(1, "No inverter is assigned. Run the assign command first.\n")
