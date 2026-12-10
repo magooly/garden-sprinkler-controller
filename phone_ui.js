@@ -236,6 +236,211 @@ document.querySelector("#gate-add-form").addEventListener("submit", (event) => {
   }, "Added with default thresholds. Adjust and save below if needed.");
 });
 
+const settingsDialog = document.querySelector("#settings-dialog");
+let notifyExpected = null;
+let notifyDraft = null;
+document.querySelector("#settings-close").addEventListener("click", () => settingsDialog.close());
+document.querySelector("#settings-refresh").addEventListener("click", loadSettings);
+document.querySelector("#open-settings").addEventListener("click", () => { settingsDialog.showModal(); loadSettings(); });
+document.querySelector("#settings-open-inverter").addEventListener("click", () => {
+  settingsDialog.close();
+  inverterDialog.showModal();
+  loadInverter();
+});
+
+async function loadSettings() {
+  const smtp = document.querySelector("#notify-smtp");
+  document.querySelector("#notify-status").textContent = "";
+  smtp.textContent = "Loading notification settings...";
+  renderStationSettings();
+  try {
+    const {notifications} = await request("/api/notifications");
+    notifyExpected = {enabled: notifications.enabled, recipients: notifications.recipients};
+    notifyDraft = {enabled: notifications.enabled, recipients: [...notifications.recipients]};
+    smtp.textContent = notifications.smtp_configured
+      ? `SMTP configured; sender ${notifications.sender}.`
+        + (notifications.last_sent ? ` Last email: ${new Date(notifications.last_sent).toLocaleString()}.` : " No email sent yet.")
+        + (notifications.last_error ? ` Last error: ${notifications.last_error}` : "")
+      : "SMTP is not configured, so no emails can be sent yet. On the controller run: "
+        + ".venv/bin/python notifications.py credentials — then restart the controller service.";
+  } catch (error) {
+    smtp.textContent = `Notification settings unavailable: ${error.message}`;
+    notifyExpected = null;
+    notifyDraft = null;
+  }
+  renderNotifyDraft();
+}
+
+function renderNotifyDraft() {
+  const list = document.querySelector("#notify-recipients");
+  const enabledBox = document.querySelector("#notify-enabled");
+  list.replaceChildren();
+  const editable = Boolean(notifyDraft);
+  enabledBox.disabled = !editable;
+  document.querySelector("#notify-save").disabled = !editable;
+  document.querySelector("#notify-test").disabled = !editable;
+  if (!notifyDraft) return;
+  enabledBox.checked = notifyDraft.enabled;
+  for (const address of notifyDraft.recipients) {
+    const item = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = `${address} `;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "quiet";
+    remove.textContent = "Remove";
+    remove.addEventListener("click", () => {
+      notifyDraft.recipients = notifyDraft.recipients.filter(existing => existing !== address);
+      document.querySelector("#notify-status").textContent = "Removed. Press Save notifications to apply.";
+      renderNotifyDraft();
+    });
+    item.append(label, remove);
+    list.append(item);
+  }
+  if (!notifyDraft.recipients.length) {
+    const item = document.createElement("li");
+    item.textContent = "No recipients yet.";
+    list.append(item);
+  }
+}
+
+document.querySelector("#notify-enabled").addEventListener("change", (event) => {
+  if (notifyDraft) notifyDraft.enabled = event.target.checked;
+});
+
+document.querySelector("#notify-add-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!notifyDraft) return;
+  const input = document.querySelector("#notify-add");
+  const statusLine = document.querySelector("#notify-status");
+  const address = input.value.trim();
+  if (!/^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,63}$/.test(address)) {
+    statusLine.textContent = "Enter a valid email address.";
+    return;
+  }
+  if (notifyDraft.recipients.includes(address)) {
+    statusLine.textContent = "That address is already added.";
+    return;
+  }
+  if (notifyDraft.recipients.length >= 10) {
+    statusLine.textContent = "Up to 10 recipients are supported.";
+    return;
+  }
+  notifyDraft.recipients.push(address);
+  input.value = "";
+  statusLine.textContent = "Added. Press Save notifications to apply.";
+  renderNotifyDraft();
+});
+
+document.querySelector("#notify-save").addEventListener("click", async () => {
+  if (!notifyDraft || !notifyExpected) return;
+  const statusLine = document.querySelector("#notify-status");
+  statusLine.textContent = "Saving...";
+  try {
+    const {notifications} = await request("/api/notifications", {method: "POST", body: JSON.stringify({
+      enabled: notifyDraft.enabled, recipients: notifyDraft.recipients, expected: notifyExpected,
+    })});
+    notifyExpected = {enabled: notifications.enabled, recipients: notifications.recipients};
+    notifyDraft = {enabled: notifications.enabled, recipients: [...notifications.recipients]};
+    renderNotifyDraft();
+    statusLine.textContent = notifications.smtp_configured
+      ? "Saved." : "Saved. Emails start once SMTP is configured on the controller.";
+  } catch (error) {
+    statusLine.textContent = error.message;
+  }
+});
+
+document.querySelector("#notify-test").addEventListener("click", async () => {
+  const statusLine = document.querySelector("#notify-status");
+  statusLine.textContent = "Sending test email...";
+  try {
+    await request("/api/notify-test", {method: "POST", body: "{}"});
+    statusLine.textContent = "Test email sent.";
+  } catch (error) {
+    statusLine.textContent = `Test failed: ${error.message}`;
+  }
+});
+
+document.querySelector("#settings-station").addEventListener("change", renderStationSettings);
+
+function renderStationSettings() {
+  const select = document.querySelector("#settings-station");
+  const fields = document.querySelector("#settings-station-fields");
+  fields.replaceChildren();
+  const previous = select.value;
+  select.replaceChildren();
+  const status = currentStatus;
+  if (!status) {
+    const note = document.createElement("p");
+    note.textContent = "Station settings appear once the controller status has loaded.";
+    fields.append(note);
+    return;
+  }
+  for (const zone of status.channels) {
+    if (zone.master || zone.available === false) continue;
+    const option = document.createElement("option");
+    option.value = String(zone.channel);
+    option.textContent = `Station ${zone.channel + 1} — ${zone.name}`;
+    select.append(option);
+  }
+  if ([...select.options].some(option => option.value === previous)) select.value = previous;
+  const zone = status.channels.find(item => item.channel === Number(select.value));
+  if (!zone) return;
+  const addField = (labelText, value, saveText, onSave) => {
+    const field = document.createElement("label");
+    field.className = "gate-field";
+    field.append(`${labelText} `);
+    const input = document.createElement("input");
+    input.type = "text";
+    input.inputMode = "decimal";
+    input.maxLength = 6;
+    input.value = value;
+    field.append(input);
+    const save = document.createElement("button");
+    save.type = "button";
+    save.className = "quiet";
+    save.textContent = saveText;
+    save.addEventListener("click", () => onSave(input.value.trim()));
+    fields.append(field, save);
+  };
+  const report = document.createElement("p");
+  report.setAttribute("role", "status");
+  const saveSetting = async (path, payload, success) => {
+    report.textContent = "Saving...";
+    try {
+      const result = await request(path, {method: "POST", body: JSON.stringify({
+        channel: zone.channel, revision: status.revision, ...payload,
+      })});
+      renderStatus(result.status);
+      renderStationSettings();
+      document.querySelector("#settings-station-fields").append(report);
+      report.textContent = success;
+    } catch (error) {
+      report.textContent = `Cannot save: ${error.message}`;
+    }
+  };
+  addField("Continuous reminder (minutes, blank = off)",
+    String(zone.continuous_reminder_minutes ?? ""), "Save reminder", (raw) => {
+      if (raw && (!/^[0-9]+$/.test(raw) || Number(raw) < 1 || Number(raw) > 1440)) {
+        report.textContent = "Reminder must be blank or 1 to 1440 minutes.";
+        return;
+      }
+      saveSetting("/api/reminder", {minutes: raw ? Number(raw) : null}, "Reminder saved.");
+    });
+  if (zone.tapo?.assigned) {
+    addField("Current limit (amps, blank = off)",
+      String(zone.max_current_amps ?? ""), "Save current limit", (raw) => {
+        if (raw && (!/^[0-9]{1,2}(\.[0-9]{1,2})?$/.test(raw) || Number(raw) <= 0 || Number(raw) > 16)) {
+          report.textContent = "Current limit must be blank or above 0 and at most 16 amps.";
+          return;
+        }
+        saveSetting("/api/current-limit", {amps: raw ? Number(raw) : null},
+          "Current limit saved. This is supervision, not electrical protection.");
+      });
+  }
+  fields.append(report);
+}
+
 function showYearlyEnergy(years) {
   const target = document.querySelector("#tapo-yearly-energy");
   target.replaceChildren();
@@ -969,6 +1174,12 @@ function signedOut() {
   document.querySelector("#gate-list").replaceChildren();
   document.querySelector("#gate-status").textContent = "";
   document.querySelector("#gate-panel").classList.add("hidden");
+  settingsDialog.close();
+  notifyExpected = null;
+  notifyDraft = null;
+  document.querySelector("#notify-recipients").replaceChildren();
+  document.querySelector("#notify-status").textContent = "";
+  document.querySelector("#settings-station-fields").replaceChildren();
   closeTapoGraph();
   resetExitPrompt();
   historyRequestId += 1;

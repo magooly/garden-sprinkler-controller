@@ -410,8 +410,8 @@ body.tapo-view #channels {
 .tapo-sample-cost { color: white; font-size: 1.25rem; font-weight: bold; margin: 4px 0; }
 #tapo-rate-settings { margin: 12px 0; }
 #tapo-yearly-energy { max-height: 12em; overflow-y: auto; overflow-wrap: anywhere; }
-#health-dialog, #inverter-dialog { width: min(90vw, 700px); max-height: 85vh; overflow-y: auto; background: #202a31; color: white; border: 1px solid white; }
-#health-dialog::backdrop, #inverter-dialog::backdrop { background: #000a; }
+#health-dialog, #inverter-dialog, #settings-dialog { width: min(90vw, 700px); max-height: 85vh; overflow-y: auto; background: #202a31; color: white; border: 1px solid white; }
+#health-dialog::backdrop, #inverter-dialog::backdrop, #settings-dialog::backdrop { background: #000a; }
 #health-checks dt, #inverter-checks dt { font-weight: bold; margin-top: 16px; }
 #health-checks dd, #inverter-checks dd { margin: 4px 0; overflow-wrap: anywhere; }
 .gate-row { border: 1px solid #4a5962; border-radius: 8px; padding: 10px; margin: 10px 0; }
@@ -420,6 +420,13 @@ body.tapo-view #channels {
 .gate-field input { width: 90px; margin-left: 6px; }
 .gate-row button { margin: 8px 8px 0 0; }
 #gate-add-form select { margin: 0 8px 8px 0; max-width: 100%; }
+#notify-recipients { list-style: none; padding: 0; }
+#notify-recipients li { margin: 6px 0; }
+#notify-recipients button { margin-left: 8px; }
+#notify-add-form input { max-width: 240px; margin: 0 8px; }
+#settings-dialog section { border-top: 1px solid #4a5962; margin-top: 16px; padding-top: 8px; }
+#settings-dialog button { margin: 6px 6px 0 0; }
+#settings-station { margin: 6px 0; max-width: 100%; }
 #tapo-sample-rows td { padding: 6px; white-space: nowrap; }
 
 .pause-groups {

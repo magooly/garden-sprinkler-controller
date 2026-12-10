@@ -46,6 +46,36 @@ class PhoneServerTests(unittest.TestCase):
         self.assertEqual(result["inverter"], payload)
         self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "inverter_status"})
 
+    def test_notifications_endpoints_validate_and_forward(self):
+        self.assertEqual(self.request("GET", "/api/notifications")[0], 401)
+        cookie, csrf = self.login()
+        payload = {"smtp_configured": False, "sender": "", "enabled": True,
+                   "recipients": [], "last_sent": None, "last_error": "", "alert_events": []}
+        self.mock_exchange.return_value = payload
+        code, result, _ = self.request("GET", "/api/notifications", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["notifications"], payload)
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "notify_status"})
+        body = {"enabled": True, "recipients": ["a@example.net"],
+                "expected": {"enabled": True, "recipients": []}}
+        self.assertEqual(self.request("POST", "/api/notifications", body, cookie)[0], 403)
+        for invalid in (
+            {**body, "enabled": "yes"},
+            {**body, "recipients": "a@example.net"},
+            {**body, "recipients": ["bad-address"]},
+            {**body, "recipients": [f"user{i}@example.net" for i in range(11)]},
+            {**body, "expected": {"enabled": True}},
+            {key: value for key, value in body.items() if key != "expected"},
+        ):
+            self.assertEqual(self.request("POST", "/api/notifications", invalid, cookie, csrf)[0], 400)
+        self.mock_exchange.reset_mock()
+        self.assertEqual(self.request("POST", "/api/notifications", body, cookie, csrf)[0], 200)
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "notify_recipients", **body})
+        self.mock_exchange.reset_mock()
+        self.assertEqual(self.request("POST", "/api/notify-test", {"extra": 1}, cookie, csrf)[0], 400)
+        self.assertEqual(self.request("POST", "/api/notify-test", {}, cookie, csrf)[0], 200)
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "notify_test"})
+
     def test_solar_gate_endpoint_validates_and_forwards(self):
         thresholds = {"off_below_watts": 100, "off_hold_minutes": 10,
                       "resume_above_watts": 300, "resume_hold_minutes": 5}

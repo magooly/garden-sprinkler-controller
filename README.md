@@ -700,6 +700,32 @@ because a single high reading is never enough. Garden stations 1-8 switch
 through the Waveshare relay board, which measures nothing, so they cannot
 have current limits without added metering hardware.
 
+## Optional fault email notifications and the Settings page
+
+The phone interface has a **Settings** button on the home page. It gathers the
+user-changeable items in one place: fault email notifications, per-station
+continuous reminders and current limits, and a shortcut to the solar inverter
+settings. Hardware wiring (plug assignment, relay boards, the inverter address)
+and all credentials deliberately stay on the controller's command line.
+
+Fault emails cover controller faults, garden group faults and station faults —
+including current-limit trips. SMTP server details are entered privately on
+the controller and are never shown in, or accepted from, the web interface:
+
+```sh
+.venv/bin/python notifications.py credentials   # host, port, ssl/starttls, login, sender
+.venv/bin/python notifications.py test          # send a test email now
+```
+
+Restart the controller service after saving SMTP details. Recipient addresses
+(up to 10) and the on/off switch are then edited in the phone app's Settings,
+applied live and recorded in history; a **Send test email** button confirms
+the path end to end. Faults within a short window are batched into a single
+email, and at most one email per minute is sent. A failed send is logged and
+shown in Settings and System health — it never stops the controller, and
+email delivery is never guaranteed, so do not rely on it as the only
+indication of a fault.
+
 ## Optional phone control over Tailscale
 
 The optional phone interface lets you check channel status, start a manual
@@ -1375,6 +1401,8 @@ The UI and scheduling code use the `RelayBackend` protocol in
   reader, generation-gate hysteresis and setup command.
 - [current_guard.py](current_guard.py): per-station current supervision for
   running Tapo stations.
+- [notifications.py](notifications.py): private SMTP setup and batched fault
+  email notifications.
 - [energy_ledger.py](energy_ledger.py): permanent yearly counter totals, tariff
   accounting and validated backup checkpoints.
 - [activity_history.py](activity_history.py): bounded event history and selectable
@@ -1407,7 +1435,7 @@ service, Tapo, phone and backup suites below do not need a graphical display:
   test_tapo_details test_tapo_details_service test_tapo_samples \
   test_tapo_timeline test_phone_server test_system_backup test_continuous_schedule \
   test_activity_history test_history_display test_timetable_profiles test_schedule_overview \
-  test_sungrow_inverter test_current_guard
+  test_sungrow_inverter test_current_guard test_notifications
 ```
 
 Tests cover validation, configuration round-trips and failure preservation,

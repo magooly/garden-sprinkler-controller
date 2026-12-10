@@ -741,6 +741,46 @@ class CurrentLimitServiceTests(unittest.TestCase):
         self.assertNotIn(8, service.controller.channel_faults)
 
 
+class NotificationServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(self.directory) / "settings.json"
+        self.device = FakeDevice()
+        save_zones(self.path, default_zones())
+        save_rain_pause(self.path, False)
+        self.service = Service(self.path, self.device)
+
+    def test_recipients_are_saved_applied_and_guarded(self) -> None:
+        from notifications import load_notify, notify_path
+        status = self.service.dispatch({"command": "notify_status"})
+        self.assertFalse(status["smtp_configured"])
+        self.assertEqual(status["recipients"], [])
+        self.assertTrue(status["enabled"])
+        with self.assertRaises(ValueError):  # stale expected settings
+            self.service.dispatch({"command": "notify_recipients", "enabled": True,
+                                   "recipients": ["a@example.net"],
+                                   "expected": {"enabled": False, "recipients": []}})
+        with self.assertRaises(ValueError):  # invalid address
+            self.service.dispatch({"command": "notify_recipients", "enabled": True,
+                                   "recipients": ["nope"],
+                                   "expected": {"enabled": True, "recipients": []}})
+        result = self.service.dispatch({"command": "notify_recipients", "enabled": True,
+                                        "recipients": ["a@example.net", "b@example.net"],
+                                        "expected": {"enabled": True, "recipients": []}})
+        self.assertEqual(result["recipients"], ["a@example.net", "b@example.net"])
+        saved = load_notify(notify_path(self.path))
+        self.assertEqual(saved.recipients, ("a@example.net", "b@example.net"))
+        self.assertEqual(self.service.notifier.config, saved)
+        with self.assertRaises(ValueError):  # no SMTP configured yet
+            self.service.dispatch({"command": "notify_test"})
+
+    def test_faults_reach_the_notifier(self) -> None:
+        observed = []
+        self.service.notifier.observe = lambda *event: observed.append(event)
+        self.service.fail(RuntimeError("relay exploded"))
+        self.assertTrue(any(event[2] == "FAULT" and "relay exploded" in event[3] for event in observed))
+
+
 class SocketTests(unittest.TestCase):
     def test_continuous_run_desktop_sync_disconnect_stop_and_restart(self) -> None:
         setup_client = ServiceClient(self.running.path)

@@ -34,6 +34,10 @@ from sungrow_inverter import (
     GATE_KEYS, GateConfig, InverterMonitor, encode_config, inverter_path,
     load_config as load_inverter_config,
 )
+from notifications import (
+    Notifier, NotifyConfig, decode_notify, encode_notify, load_notify, load_smtp,
+    notify_path, smtp_path,
+)
 
 import sqlite3
 import system_backup
@@ -64,6 +68,10 @@ class Service:
         self.restore_restart_required = False
         self.recovery_backup = ""
         self.history = ActivityHistory(config)
+        self.notifier = Notifier(
+            load_smtp(smtp_path(config)) if smtp_path(config).exists() else None,
+            load_notify(notify_path(config)) if notify_path(config).exists() else NotifyConfig(),
+        )
         if secondary is not None and mapping_path(config).exists():
             raise ValueError("Choose either Tapo plugs or a second Waveshare board for channels 9-16.")
         self.relay = TapoRelays(relay, config) if mapping_path(config).exists() else RelayBoards(relay, secondary)
@@ -83,7 +91,7 @@ class Service:
         self.controller = Controller(
             zones, self.relay, rain_paused=load_rain_pause(config),
             channel_count=self.relay.channel_count,
-            activity=self.history.record,
+            activity=self._activity,
             available_channels=self.relay.available_channels if isinstance(self.relay, TapoRelays) else None,
             random_channels=frozenset(
                 index + 8 for index, plug in enumerate(self.relay.plugs)
@@ -106,13 +114,17 @@ class Service:
             # Decide the gates before the first tick so a restart cannot run the stations at night.
             self.inverter.poll_now()
         if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None:
-            self.relay.hot_water.activity = self.history.record
+            self.relay.hot_water.activity = self._activity
         self.history.record(None, "Controller", "STARTED",
                             "Startup; OFF commands attempted. Check group/station faults; "
                             "off-peak OFF requests are confirmed asynchronously."
                             if self.controller.split_groups else "Startup; outputs initialized OFF")
         if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None:
             self.history.record(15, "Hot Water System", "REQUESTED OFF", "Startup request; not yet confirmed")
+
+    def _activity(self, channel: int | None, name: str, event: str, reason: str) -> None:
+        self.history.record(channel, name, event, reason)
+        self.notifier.observe(channel, name, event, reason)
 
     def fail(self, error: Exception) -> None:
         self.fault = error_details(error)
@@ -123,7 +135,7 @@ class Service:
         except ExceptionGroup as shutdown:
             self.fault += "; OFF failures: " + error_details(shutdown)
             logging.error("Shutdown failed: %s", error_details(shutdown))
-        self.history.record(None, "Controller", "FAULT", self.fault)
+        self._activity(None, "Controller", "FAULT", self.fault)
 
     def tick(self) -> None:
         try:
@@ -276,6 +288,15 @@ class Service:
                 value += (f"; solar hold on station {gate['channel'] + 1}: "
                           + ("undecided" if gate["active"] is None else "ACTIVE" if gate["active"] else "clear"))
             checks.append({"label": f"Sungrow inverter ({inverter['host']})", "value": value})
+        notify = self.notifier.status()
+        checks.append({"label": "Fault email notifications", "value": (
+            "SMTP not configured; run notifications.py credentials on the controller"
+            if not notify["smtp_configured"] else
+            ("Disabled" if not notify["enabled"] else
+             f"Enabled for {len(notify['recipients'])} recipient(s)")
+            + (f"; last sent {notify['last_sent']}" if notify["last_sent"] else "; none sent yet")
+            + (f"; last error: {notify['last_error']}" if notify["last_error"] else "")
+        )})
         details = self.dispatch({"command": "tapo_details"})
         for row in details["rows"]:
             stamp = row["updated"]
@@ -346,6 +367,28 @@ class Service:
                 if action == "set" else "Station no longer follows the inverter",
             )
             return self.dispatch({"command": "inverter_status"})
+        if command == "notify_status":
+            return self.notifier.status()
+        if command == "notify_recipients":
+            current = self.notifier.status()
+            expected = request.get("expected")
+            if expected != {"enabled": current["enabled"], "recipients": current["recipients"]}:
+                raise ValueError("Notification settings changed elsewhere; refresh Settings before saving.")
+            updated = decode_notify({
+                "version": 1, "enabled": request.get("enabled"), "recipients": request.get("recipients"),
+            })
+            try:
+                _save_json(notify_path(self.config), encode_notify(updated))
+            except OSError as error:
+                raise ValueError(f"Notification settings were not saved: {error}") from None
+            self.notifier.set_recipients(updated)
+            self.history.record(None, "Controller", "NOTIFICATIONS UPDATED",
+                                f"{'Enabled' if updated.enabled else 'Disabled'}; "
+                                f"{len(updated.recipients)} recipient(s)")
+            return self.notifier.status()
+        if command == "notify_test":
+            self.notifier.send_test()
+            return self.notifier.status()
         if command == "system_health":
             return self.system_health()
         if command == "tapo_details":

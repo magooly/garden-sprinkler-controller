@@ -55,6 +55,7 @@
       <button id="open-tapo" class="quiet home-only" type="button">Show Tapo Details</button>
       <button id="open-health" class="quiet home-only" type="button">System health</button>
       <button id="open-inverter" class="quiet home-only" type="button">Solar inverter</button>
+      <button id="open-settings" class="quiet home-only" type="button">Settings</button>
       <dialog id="health-dialog" aria-labelledby="health-heading">
         <h2 id="health-heading">System health (read-only)</h2>
         <button id="health-close" class="quiet" type="button">Close health</button>
@@ -79,6 +80,39 @@
             <button id="gate-add" class="quiet" type="submit">Follow the inverter</button>
           </form>
           <p id="gate-status" role="status"></p>
+        </section>
+      </dialog>
+      <dialog id="settings-dialog" aria-labelledby="settings-heading">
+        <h2 id="settings-heading">Settings</h2>
+        <button id="settings-close" class="quiet" type="button">Close settings</button>
+        <button id="settings-refresh" class="quiet" type="button">Refresh settings</button>
+        <section aria-labelledby="notify-heading">
+          <h3 id="notify-heading">Fault email notifications</h3>
+          <p>Emails are sent for controller, garden and station faults, including current-limit
+             trips. SMTP server details are set privately on the controller with
+             notifications.py; they never appear here.</p>
+          <p id="notify-smtp" role="status"></p>
+          <label><input id="notify-enabled" type="checkbox"> Send fault emails</label>
+          <ul id="notify-recipients"></ul>
+          <form id="notify-add-form">
+            <label for="notify-add">Add recipient</label>
+            <input id="notify-add" type="text" inputmode="email" maxlength="254" autocomplete="email">
+            <button class="quiet" type="submit">Add</button>
+          </form>
+          <button id="notify-save" class="quiet" type="button">Save notifications</button>
+          <button id="notify-test" class="quiet" type="button">Send test email</button>
+          <p id="notify-status" role="status"></p>
+        </section>
+        <section aria-labelledby="station-settings-heading">
+          <h3 id="station-settings-heading">Station settings</h3>
+          <p>Reminders and current limits are also editable on each station's card.</p>
+          <label for="settings-station">Station</label>
+          <select id="settings-station"></select>
+          <div id="settings-station-fields"></div>
+        </section>
+        <section aria-labelledby="settings-solar-heading">
+          <h3 id="settings-solar-heading">Solar</h3>
+          <button id="settings-open-inverter" class="quiet" type="button">Open solar inverter settings</button>
         </section>
       </dialog>
       <section id="tapo-panel" class="panel hidden" aria-labelledby="tapo-heading">

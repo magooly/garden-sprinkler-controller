@@ -22,6 +22,7 @@ from typing import Mapping
 from urllib.parse import parse_qs, urlsplit
 
 from controller import MAX_MANUAL_MINUTES, decode_zones, encode_zones
+from notifications import MAX_RECIPIENTS, validate_recipient
 from service import DEFAULT_CONFIG, default_socket, exchange
 from system_backup import MAX_TRANSPORT_BYTES
 
@@ -287,7 +288,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send(HTTPStatus.OK, body, content_type)
             return
-        if path not in ("/api/session", "/api/status", "/api/history", "/api/backup", "/api/tapo-details", "/api/tapo-timeline", "/api/system-health", "/api/inverter"):
+        if path not in ("/api/session", "/api/status", "/api/history", "/api/backup", "/api/tapo-details", "/api/tapo-timeline", "/api/system-health", "/api/inverter", "/api/notifications"):
             self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return
         session_info = self._session()
@@ -310,6 +311,10 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/inverter":
                 result = exchange(self.server.service_socket, {"command": "inverter_status"})
                 self._send_json(HTTPStatus.OK, {"inverter": result})
+                return
+            if path == "/api/notifications":
+                result = exchange(self.server.service_socket, {"command": "notify_status"})
+                self._send_json(HTTPStatus.OK, {"notifications": result})
                 return
             if path == "/api/tapo-timeline":
                 query = parse_qs(url.query, keep_blank_values=True)
@@ -365,7 +370,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
         if path not in ("/api/login", "/api/logout", "/api/command", "/api/restore", "/api/reminder", "/api/window-pause", "/api/continuous-schedule", "/api/random-routine",
-                        "/api/backup", "/api/backup-preview", "/api/tapo-rate", "/api/solar-gate", "/api/current-limit"):
+                        "/api/backup", "/api/backup-preview", "/api/tapo-rate", "/api/solar-gate", "/api/current-limit", "/api/notifications", "/api/notify-test"):
             self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return
         try:
@@ -399,6 +404,36 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                     f"{SESSION_COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict"
                 )},
             )
+            return
+        if path in ("/api/notifications", "/api/notify-test"):
+            try:
+                if path == "/api/notify-test":
+                    if body:
+                        raise ValueError("A test request takes no settings.")
+                    result = exchange(self.server.service_socket, {"command": "notify_test"})
+                    self._send_json(HTTPStatus.OK, {"notifications": result})
+                    return
+                if set(body) != {"enabled", "recipients", "expected"}:
+                    raise ValueError("Send enabled, recipients and the expected current settings.")
+                if type(body["enabled"]) is not bool:
+                    raise ValueError("Notifications enabled must be true or false.")
+                recipients = body["recipients"]
+                if not isinstance(recipients, list) or len(recipients) > MAX_RECIPIENTS:
+                    raise ValueError(f"Recipients must be a list of up to {MAX_RECIPIENTS} addresses.")
+                for address in recipients:
+                    validate_recipient(address)
+                expected = body["expected"]
+                if (
+                    not isinstance(expected, dict) or set(expected) != {"enabled", "recipients"}
+                    or type(expected["enabled"]) is not bool or not isinstance(expected["recipients"], list)
+                ):
+                    raise ValueError("Refresh Settings before saving.")
+                result = exchange(self.server.service_socket, {"command": "notify_recipients", **body})
+                self._send_json(HTTPStatus.OK, {"notifications": result})
+            except ValueError as error:
+                self._error(HTTPStatus.BAD_REQUEST, str(error))
+            except OSError as error:
+                self._error(HTTPStatus.SERVICE_UNAVAILABLE, str(error))
             return
         if path == "/api/solar-gate":
             try:
