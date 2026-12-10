@@ -72,8 +72,8 @@ async function loadInverter() {
       status.textContent = "No inverter is configured. Run sungrow_inverter.py assign on the controller, then restart the service.";
       return;
     }
-    status.textContent = inverter.error
-      ? `Unavailable: ${inverter.error}`
+    status.textContent = inverter.read_error
+      ? `Unavailable: ${inverter.read_error}`
         + (inverter.updated ? ` — showing the last reading from ${new Date(inverter.updated).toLocaleString()}` : "")
       : inverter.updated ? `Read: ${new Date(inverter.updated).toLocaleString()}` : "No reading yet.";
     const rows = [];

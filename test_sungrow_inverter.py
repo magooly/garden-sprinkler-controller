@@ -225,19 +225,21 @@ class InverterMonitorTests(unittest.TestCase):
         self.assertEqual(monitor.gate_state(), (16, False))
         status = monitor.status()
         self.assertTrue(status["configured"])
+        # "error" is reserved by the control-socket reply protocol.
+        self.assertNotIn("error", status)
         self.assertEqual(status["reading"]["active_power_watts"], 2000)
-        self.assertEqual(status["error"], "")
+        self.assertEqual(status["read_error"], "")
         self.assertFalse(status["gate"]["active"])
         clock[0] = 100.0
         monitor.poll_now()
         status = monitor.status()
-        self.assertEqual(status["error"], "inverter offline")
+        self.assertEqual(status["read_error"], "inverter offline")
         # The last good reading is kept for display while unavailable.
         self.assertEqual(status["reading"]["active_power_watts"], 2000)
         self.assertEqual(monitor.gate_state(), (16, False))
         clock[0] = 100.0 + 601
         monitor.poll_now()
-        self.assertEqual(monitor.status()["error"], "")
+        self.assertEqual(monitor.status()["read_error"], "")
 
     def test_unknown_generation_activates_the_gate_after_the_hold(self):
         clock = [0.0]

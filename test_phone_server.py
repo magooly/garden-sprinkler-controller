@@ -38,7 +38,7 @@ class PhoneServerTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/api/inverter")[0], 401)
         cookie, _ = self.login()
         payload = {"configured": True, "host": "192.168.0.123", "port": 502, "unit_id": 1,
-                   "reading": {"active_power_watts": 2500}, "error": "", "updated": None,
+                   "reading": {"active_power_watts": 2500}, "read_error": "", "updated": None,
                    "gate": {"channel": 16, "active": False}}
         self.mock_exchange.return_value = payload
         code, result, _ = self.request("GET", "/api/inverter", cookie=cookie)

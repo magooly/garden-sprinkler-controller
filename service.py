@@ -233,8 +233,8 @@ class Service:
         if self.inverter is not None:
             inverter = self.inverter.status()
             reading, gate = inverter["reading"], inverter["gate"]
-            if inverter["error"]:
-                value = f"Unavailable: {inverter['error']}"
+            if inverter["read_error"]:
+                value = f"Unavailable: {inverter['read_error']}"
             elif isinstance(reading, dict):
                 value = (f"{reading['state']}; generating {reading['active_power_watts']} W; "
                          f"today {reading['daily_yield_kwh']} kWh; read {inverter['updated']}")

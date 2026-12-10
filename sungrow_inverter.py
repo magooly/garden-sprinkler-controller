@@ -309,7 +309,7 @@ class InverterMonitor:
                 "port": self.config.port,
                 "unit_id": self.config.unit_id,
                 "reading": None if self.reading is None else dict(self.reading),
-                "error": self.error,
+                "read_error": self.error,
                 "updated": self.updated,
                 "gate": None if self.config.gate is None else {
                     "channel": self.config.gate.channel,
