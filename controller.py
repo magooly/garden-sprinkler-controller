@@ -528,6 +528,7 @@ class Controller:
         self.split_groups = self.channel_count >= 16
         self.garden_fault = ""
         self.channel_faults: dict[int, str] = {}
+        self.inhibited: dict[int, str] = {}
         for channel, zone in enumerate(self.zones):
             if zone.random_routine.enabled and channel not in self.random_channels:
                 self.channel_faults[channel] = "Random routine requires an assigned non-hot-water Tapo plug."
@@ -543,6 +544,26 @@ class Controller:
         if errors:
             self.closed = True
             raise ExceptionGroup("Some relays could not be initialized OFF", errors)
+
+    def set_inhibit(self, channel: int, reason: str) -> None:
+        """Hold one non-pump channel off until cleared; schedules resume on clear."""
+        if type(channel) is not int or channel not in range(self.channel_count) or channel == self.master_channel:
+            raise ValueError("Choose a configured non-pump channel to hold.")
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("A hold reason is required.")
+        if channel in self.inhibited:
+            self.inhibited[channel] = reason
+            return
+        self.inhibited[channel] = reason
+        self.random_waits.pop(channel, None)
+        if channel in self.runs:
+            self._off(channel, reason)
+        self._record(channel, "SOLAR HOLD", reason)
+
+    def clear_inhibit(self, channel: int, now: datetime) -> None:
+        if self.inhibited.pop(channel, None) is not None:
+            self._record(channel, "SOLAR HOLD CLEARED", "Scheduled and manual operation available again")
+            self.tick(now)
 
     def fail_station(self, channel: int, error: Exception) -> None:
         self.channel_faults[channel] = str(error)
@@ -741,6 +762,8 @@ class Controller:
             raise ValueError("This channel has no assigned output device.")
         if channel in self.channel_faults:
             raise ValueError("This appliance station is faulted. Use Retry station to confirm OFF before starting.")
+        if channel in self.inhibited:
+            raise ValueError(self.inhibited[channel])
         if channel < 8 and self.garden_fault:
             raise ValueError("Garden group is faulted. Check hardware and restart the controller.")
         if channel == self.master_channel:
@@ -852,6 +875,8 @@ class Controller:
         monotonic_now = self.clock()
         for channel, zone in enumerate(self.zones):
             if channel in self.channel_faults or (channel < 8 and self.garden_fault):
+                continue
+            if channel in self.inhibited:
                 continue
             if self.rain_paused and not zone.rain_pause_exempt:
                 continue

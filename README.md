@@ -624,6 +624,50 @@ This feature does not inspect or change the plug's independent power-restoration
 setting, and cannot guarantee it stays OFF when supply first returns. Confirm
 that behaviour separately before relying on unattended hot-water control.
 
+## Optional Sungrow solar inverter and solar hold
+
+The controller can read a Sungrow inverter over LAN Modbus TCP (for example a
+WiNet-S dongle on a cabled or Wi-Fi connection). All inverter access is
+read-only: the controller never writes a register to the inverter. With the
+controller stopped, record the inverter once:
+
+```sh
+.venv/bin/python sungrow_inverter.py assign 192.168.0.123
+.venv/bin/python sungrow_inverter.py read   # optional live check, no controller needed
+```
+
+After a service restart, the background service samples the inverter about
+every 30 seconds. The phone interface gains a **Solar inverter** button that
+shows the model/serial, running state, current generation, today's and
+lifetime yield, string voltages/currents, grid voltage/frequency and internal
+temperature, plus the time of the last successful reading. When the inverter
+is unreachable, the last reading is shown with an explicit unavailable notice;
+System health also gains a Sungrow row.
+
+Optionally, one appliance station (9-24) can be **held off while the inverter
+is not generating**:
+
+```sh
+.venv/bin/python sungrow_inverter.py gate 17 \
+  --off-below 100 --off-hold 10 --resume-above 300 --resume-hold 5
+```
+
+The hold is force-off only: when generation stays below `--off-below` watts
+for `--off-hold` minutes (dusk, heavy cloud, inverter shutdown), any run on
+the gated station is stopped and new manual or scheduled starts are rejected
+with a clear message. When generation stays above `--resume-above` watts for
+`--resume-hold` minutes, the hold clears and a still-active schedule window
+resumes automatically; the hold itself never requests ON. An unreadable
+inverter counts as not generating, so a lost connection fails safe after the
+off hold time. At startup the first reading decides the hold immediately,
+before scheduling begins. Generation is measured at the inverter; it is not
+household surplus, and the hold does not prove electrical isolation.
+
+The gate cannot control the isolated off-peak hot-water station, and the gated
+station must have an assigned output device. Remove the gate or the inverter
+with `ungate` or `unassign` while the controller is stopped. The settings live
+beside the main settings file in `settings.json.sungrow.json`.
+
 ## Optional phone control over Tailscale
 
 The optional phone interface lets you check channel status, start a manual
@@ -1295,6 +1339,8 @@ The UI and scheduling code use the `RelayBackend` protocol in
   and opt-in hot-water reconciliation.
 - [tapo_details.py](tapo_details.py): read-only telemetry and persistent
   five-minute measurements.
+- [sungrow_inverter.py](sungrow_inverter.py): read-only Sungrow Modbus TCP
+  reader, generation-gate hysteresis and setup command.
 - [energy_ledger.py](energy_ledger.py): permanent yearly counter totals, tariff
   accounting and validated backup checkpoints.
 - [activity_history.py](activity_history.py): bounded event history and selectable
@@ -1326,7 +1372,8 @@ service, Tapo, phone and backup suites below do not need a graphical display:
   test_group_isolation test_tapo_hot_water test_tapo_plugs \
   test_tapo_details test_tapo_details_service test_tapo_samples \
   test_tapo_timeline test_phone_server test_system_backup test_continuous_schedule \
-  test_activity_history test_history_display test_timetable_profiles test_schedule_overview
+  test_activity_history test_history_display test_timetable_profiles test_schedule_overview \
+  test_sungrow_inverter
 ```
 
 Tests cover validation, configuration round-trips and failure preservation,

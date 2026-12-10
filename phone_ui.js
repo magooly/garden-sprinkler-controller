@@ -53,6 +53,65 @@ async function loadHealth() {
   }
 }
 
+const inverterDialog = document.querySelector("#inverter-dialog");
+let inverterRequestId = 0;
+document.querySelector("#inverter-close").addEventListener("click", () => { inverterRequestId += 1; inverterDialog.close(); });
+document.querySelector("#inverter-refresh").addEventListener("click", loadInverter);
+document.querySelector("#open-inverter").addEventListener("click", () => { inverterDialog.showModal(); loadInverter(); });
+
+async function loadInverter() {
+  const id = ++inverterRequestId;
+  const status = document.querySelector("#inverter-status");
+  const checks = document.querySelector("#inverter-checks");
+  checks.replaceChildren();
+  status.textContent = "Reading inverter status...";
+  try {
+    const {inverter} = await request("/api/inverter");
+    if (id !== inverterRequestId || !inverterDialog.open) return;
+    if (!inverter.configured) {
+      status.textContent = "No inverter is configured. Run sungrow_inverter.py assign on the controller, then restart the service.";
+      return;
+    }
+    status.textContent = inverter.error
+      ? `Unavailable: ${inverter.error}`
+        + (inverter.updated ? ` — showing the last reading from ${new Date(inverter.updated).toLocaleString()}` : "")
+      : inverter.updated ? `Read: ${new Date(inverter.updated).toLocaleString()}` : "No reading yet.";
+    const rows = [];
+    const reading = inverter.reading;
+    if (reading) {
+      rows.push(
+        ["Model", `${reading.model} · serial ${reading.serial}`],
+        ["State", reading.state],
+        ["Generating now", `${reading.active_power_watts} W (DC ${reading.dc_power_watts} W)`],
+        ["Today's yield", `${reading.daily_yield_kwh} kWh`],
+        ["Lifetime yield", `${reading.total_yield_kwh} kWh`],
+        ["Solar strings", reading.mppt.map(
+          (string, index) => `MPPT${index + 1}: ${string.voltage_v} V, ${string.current_a} A`,
+        ).join(" · ")],
+        ["Grid", `${reading.grid_voltage_v} V · ${reading.grid_frequency_hz} Hz`],
+        ["Internal temperature", `${reading.internal_temperature_c} °C`],
+      );
+    }
+    rows.push(["Connection", `${inverter.host}:${inverter.port}, unit ${inverter.unit_id}`]);
+    const gate = inverter.gate;
+    rows.push(["Solar hold", !gate
+      ? "Not configured — no station is held off without generation."
+      : `Station ${gate.channel + 1} (${gate.station_name}): `
+        + (gate.active === null ? "undecided" : gate.active ? "HELD OFF — the inverter is not generating" : "clear — operation allowed")
+        + `. Holds below ${gate.off_below_watts} W for ${gate.off_hold_minutes} min; `
+        + `releases above ${gate.resume_above_watts} W for ${gate.resume_hold_minutes} min.`]);
+    for (const [label, value] of rows) {
+      const term = document.createElement("dt");
+      term.textContent = label;
+      const detail = document.createElement("dd");
+      detail.textContent = value;
+      checks.append(term, detail);
+    }
+  } catch (error) {
+    if (id === inverterRequestId) status.textContent = `Inverter status unavailable: ${error.message}`;
+  }
+}
+
 function showYearlyEnergy(years) {
   const target = document.querySelector("#tapo-yearly-energy");
   target.replaceChildren();
@@ -779,6 +838,9 @@ function signedOut() {
   healthRequestId += 1;
   healthDialog.close();
   document.querySelector("#health-checks").replaceChildren();
+  inverterRequestId += 1;
+  inverterDialog.close();
+  document.querySelector("#inverter-checks").replaceChildren();
   closeTapoGraph();
   resetExitPrompt();
   historyRequestId += 1;
@@ -913,7 +975,7 @@ function renderStatus(status) {
     state.textContent = status.fault ? "State unknown" : unavailable ? "Unavailable"
       : running ? (zone.master ? "Pump ON" : zone.running.remaining === null
         ? "ON until stopped" : `ON · ${formatRemaining(zone.running.remaining).replace(" remaining", "")}`)
-        : status.operation_held ? "Restore hold" : paused ? "Rain paused" : "Off";
+        : status.operation_held ? "Restore hold" : zone?.solar_hold ? "Solar hold" : paused ? "Rain paused" : "Off";
     if (zone?.tapo?.off_peak) {
       state.textContent = `Requested ${zone.tapo.requested_state ? "ON" : "OFF"} · ${zone.tapo.availability}`;
     }
@@ -1040,6 +1102,9 @@ function renderStatus(status) {
         + (plug.confirmed_at ? ` at ${new Date(plug.confirmed_at).toLocaleString()}` : "")
         + (plug.pending ? " · request not yet confirmed" : "");
     }
+    if (zone.solar_hold && !zone.running && !zone.fault && !status.fault) {
+      state.textContent = "Off · solar hold — the inverter is not generating";
+    }
     if (zone.fault) {
       state.textContent = `Station/group fault — ${zone.fault}. Output state may be unknown. `
         + (zone.channel < 8 ? "Appliances remain enabled. Check garden hardware and restart."
@@ -1141,7 +1206,7 @@ function renderStatus(status) {
       runButton.textContent = "RUN";
       runButton.disabled = Boolean(
         status.fault || zone.fault || status.operation_held || zone.available === false || zone.running || !status.manual_timers_supported
-        || (status.rain_paused && !zone.rain_pause_exempt),
+        || zone.solar_hold || (status.rain_paused && !zone.rain_pause_exempt),
       );
       const runBlocked = document.createElement("p");
       runBlocked.className = "notice";
@@ -1151,6 +1216,7 @@ function renderStatus(status) {
         : status.operation_held ? "RUN unavailable: restore safety hold. Go Back to all zones to review the backup and resume controls."
           : zone.available === false ? "RUN unavailable: this output is not assigned or configured."
             : !status.manual_timers_supported ? "RUN unavailable: restart the updated controller service to enable manual timers."
+              : zone.solar_hold ? `RUN unavailable: ${zone.solar_hold} It resumes automatically when the inverter is generating.`
               : status.rain_paused && !zone.rain_pause_exempt
                 ? "RUN unavailable: Rain Pause is ON for this zone. Go Back to all zones and turn Rain Pause OFF to allow watering. Schedule-group pause buttons below do not change Rain Pause."
                 : zone.running ? "This zone is already running. Use STOP to end its current run." : "";

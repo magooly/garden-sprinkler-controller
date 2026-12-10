@@ -54,12 +54,20 @@
       <button id="open-history" class="quiet activity home-only" type="button">Activity history</button>
       <button id="open-tapo" class="quiet home-only" type="button">Show Tapo Details</button>
       <button id="open-health" class="quiet home-only" type="button">System health</button>
+      <button id="open-inverter" class="quiet home-only" type="button">Solar inverter</button>
       <dialog id="health-dialog" aria-labelledby="health-heading">
         <h2 id="health-heading">System health (read-only)</h2>
         <button id="health-close" class="quiet" type="button">Close health</button>
         <button id="health-refresh" class="quiet" type="button">Refresh health</button>
         <p id="health-status" role="status"></p>
         <dl id="health-checks"></dl>
+      </dialog>
+      <dialog id="inverter-dialog" aria-labelledby="inverter-heading">
+        <h2 id="inverter-heading">Solar inverter (read-only)</h2>
+        <button id="inverter-close" class="quiet" type="button">Close inverter</button>
+        <button id="inverter-refresh" class="quiet" type="button">Refresh inverter</button>
+        <p id="inverter-status" role="status"></p>
+        <dl id="inverter-checks"></dl>
       </dialog>
       <section id="tapo-panel" class="panel hidden" aria-labelledby="tapo-heading">
         <h2 id="tapo-heading">Tapo readings and estimated costs</h2>

@@ -1305,5 +1305,71 @@ class MasterPumpTests(unittest.TestCase):
         self.assertIn(7, controller.runs)
 
 
+class SolarInhibitTests(unittest.TestCase):
+    def make_controller(self, schedule=None):
+        class Relays:
+            def __init__(self):
+                self.states = [False] * 16
+                self.calls = []
+
+            def set_relay(self, channel, state):
+                self.calls.append((channel, state))
+                self.states[channel] = state
+
+        zones = default_zones(16)
+        if schedule is not None:
+            zones[8] = replace(zones[8], enabled=True, schedule=schedule)
+        events = []
+        relays = Relays()
+        controller = Controller(
+            zones, relays, lambda: 0.0,
+            activity=lambda channel, name, event, reason: events.append((channel, event, reason)),
+        )
+        return controller, relays, events
+
+    def test_inhibit_stops_the_run_and_blocks_manual_starts(self):
+        controller, relays, events = self.make_controller()
+        controller.start_manual(8, MONDAY)
+        self.assertTrue(relays.states[8])
+        controller.set_inhibit(8, "Solar hold: the inverter is not generating.")
+        self.assertFalse(relays.states[8])
+        self.assertNotIn(8, controller.runs)
+        self.assertIn((8, "SOLAR HOLD", "Solar hold: the inverter is not generating."), events)
+        with self.assertRaises(ValueError):
+            controller.start_manual(8, MONDAY)
+        with self.assertRaises(ValueError):
+            controller.toggle_test(8, MONDAY)
+        controller.clear_inhibit(8, MONDAY)
+        self.assertIn((8, "SOLAR HOLD CLEARED", "Scheduled and manual operation available again"), events)
+        controller.start_manual(8, MONDAY)
+        self.assertTrue(relays.states[8])
+
+    def test_inhibit_without_a_run_sends_no_relay_commands(self):
+        controller, relays, events = self.make_controller()
+        relays.calls.clear()
+        controller.set_inhibit(8, "Solar hold: the inverter is not generating.")
+        controller.set_inhibit(8, "Solar hold: the inverter is not generating.")
+        self.assertEqual(relays.calls, [])
+        self.assertEqual([event for _, event, _ in events if event == "SOLAR HOLD"].count("SOLAR HOLD"), 1)
+        controller.clear_inhibit(9, MONDAY)  # never held: no event
+        self.assertNotIn((9, "SOLAR HOLD CLEARED", "Scheduled and manual operation available again"), events)
+
+    def test_schedule_is_skipped_while_inhibited_and_resumes_on_clear(self):
+        controller, relays, _ = self.make_controller(schedule_for((0,), ("06:00", "06:20")))
+        controller.set_inhibit(8, "Solar hold: the inverter is not generating.")
+        controller.tick(MONDAY + timedelta(minutes=5))
+        self.assertFalse(relays.states[8])
+        self.assertNotIn(8, controller.runs)
+        controller.clear_inhibit(8, MONDAY + timedelta(minutes=6))
+        self.assertTrue(relays.states[8])
+        self.assertEqual(controller.runs[8].source, "Routine")
+
+    def test_rejected_inhibits(self):
+        controller, _, _ = self.make_controller()
+        for channel, reason in ((controller.master_channel, "x"), (99, "x"), ("8", "x"), (8, ""), (8, 5)):
+            with self.subTest(channel=channel, reason=reason), self.assertRaises(ValueError):
+                controller.set_inhibit(channel, reason)
+
+
 if __name__ == "__main__":
     unittest.main()

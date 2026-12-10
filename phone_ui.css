@@ -410,10 +410,10 @@ body.tapo-view #channels {
 .tapo-sample-cost { color: white; font-size: 1.25rem; font-weight: bold; margin: 4px 0; }
 #tapo-rate-settings { margin: 12px 0; }
 #tapo-yearly-energy { max-height: 12em; overflow-y: auto; overflow-wrap: anywhere; }
-#health-dialog { width: min(90vw, 700px); max-height: 85vh; overflow-y: auto; background: #202a31; color: white; border: 1px solid white; }
-#health-dialog::backdrop { background: #000a; }
-#health-checks dt { font-weight: bold; margin-top: 16px; }
-#health-checks dd { margin: 4px 0; overflow-wrap: anywhere; }
+#health-dialog, #inverter-dialog { width: min(90vw, 700px); max-height: 85vh; overflow-y: auto; background: #202a31; color: white; border: 1px solid white; }
+#health-dialog::backdrop, #inverter-dialog::backdrop { background: #000a; }
+#health-checks dt, #inverter-checks dt { font-weight: bold; margin-top: 16px; }
+#health-checks dd, #inverter-checks dd { margin: 4px 0; overflow-wrap: anywhere; }
 #tapo-sample-rows td { padding: 6px; white-space: nowrap; }
 
 .pause-groups {

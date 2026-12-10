@@ -584,6 +584,60 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.device.calls, [(1, True)])
 
 
+class SolarGateServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(self.directory) / "settings.json"
+        self.device = FakeDevice()
+        save_zones(self.path, default_zones())
+        save_rain_pause(self.path, False)
+
+    def test_inverter_status_reports_not_configured(self) -> None:
+        service = Service(self.path, self.device)
+        self.assertEqual(service.dispatch({"command": "inverter_status"}), {"configured": False})
+        self.assertEqual(service.status()["inhibited"], {})
+
+    def test_solar_tick_holds_and_releases_the_gated_station(self) -> None:
+        secondary = FakeDevice()
+        secondary.host = "192.0.2.2"
+        service = Service(self.path, self.device, secondary)
+
+        class Monitor:
+            active = True
+
+            def poll_due(self) -> None:
+                pass
+
+            def gate_state(self):
+                return (8, self.active)
+
+        service.inverter = monitor = Monitor()
+        service.dispatch({"command": "manual", "channel": 8})
+        self.assertTrue(secondary.states[0])
+        service.solar_tick()
+        self.assertFalse(secondary.states[0])
+        self.assertEqual(service.status()["inhibited"],
+                         {"8": "Solar hold: the inverter is not generating."})
+        with self.assertRaises(ValueError):
+            service.dispatch({"command": "manual", "channel": 8})
+        monitor.active = False
+        service.solar_tick()
+        self.assertEqual(service.status()["inhibited"], {})
+        service.dispatch({"command": "manual", "channel": 8})
+        self.assertTrue(secondary.states[0])
+
+    def test_startup_rejects_a_gate_on_an_unavailable_station(self) -> None:
+        import json
+        from sungrow_inverter import inverter_path
+        inverter_path(self.path).write_text(json.dumps({
+            "version": 1, "host": "192.168.0.123", "port": 502, "unit_id": 1,
+            "gate": {"channel": 8, "off_below_watts": 100, "off_hold_minutes": 10,
+                     "resume_above_watts": 300, "resume_hold_minutes": 5},
+        }), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            Service(self.path, self.device)
+
+
 class SocketTests(unittest.TestCase):
     def test_continuous_run_desktop_sync_disconnect_stop_and_restart(self) -> None:
         setup_client = ServiceClient(self.running.path)

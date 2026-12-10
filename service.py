@@ -29,6 +29,7 @@ from waveshare_relay import DEFAULT_HOST, DEFAULT_PORT, RelayBoards, WaveshareRe
 from timetable_profiles import TimetableProfiles
 from tapo_plugs import TapoRelays, mapping_path
 from tapo_details import TapoDetails
+from sungrow_inverter import InverterMonitor, inverter_path, load_config as load_inverter_config
 
 import sqlite3
 import system_backup
@@ -88,6 +89,18 @@ class Service:
         self.revision = uuid.uuid4().hex
         self.controller.operation_held = restore_held
         self.fault = ""
+        self.inverter: InverterMonitor | None = None
+        if inverter_path(config).exists():
+            inverter_config = load_inverter_config(inverter_path(config))
+            gate = inverter_config.gate
+            if gate is not None:
+                if gate.channel not in self.controller.available_channels:
+                    raise ValueError("The solar gate station has no assigned output device.")
+                if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None and gate.channel == 15:
+                    raise ValueError("The solar gate cannot control the isolated hot-water station.")
+            self.inverter = InverterMonitor(inverter_config)
+            # Decide the gate before the first tick so a restart cannot run the station at night.
+            self.inverter.poll_now()
         if isinstance(self.relay, TapoRelays) and self.relay.hot_water is not None:
             self.relay.hot_water.activity = self.history.record
         self.history.record(None, "Controller", "STARTED",
@@ -111,6 +124,22 @@ class Service:
     def tick(self) -> None:
         try:
             self.controller.tick(datetime.now())
+        except (OSError, RuntimeError, ExceptionGroup) as error:
+            self.fail(error)
+
+    def solar_tick(self) -> None:
+        if self.inverter is None or self.controller.closed:
+            return
+        self.inverter.poll_due()
+        state = self.inverter.gate_state()
+        if state is None:
+            return
+        channel, active = state
+        try:
+            if active and channel not in self.controller.inhibited:
+                self.controller.set_inhibit(channel, "Solar hold: the inverter is not generating.")
+            elif not active and channel in self.controller.inhibited:
+                self.controller.clear_inhibit(channel, datetime.now())
         except (OSError, RuntimeError, ExceptionGroup) as error:
             self.fail(error)
 
@@ -146,6 +175,7 @@ class Service:
             "group_controls_supported": True,
             "garden_fault": controller.garden_fault,
             "channel_faults": {str(channel): error for channel, error in controller.channel_faults.items()},
+            "inhibited": {str(channel): reason for channel, reason in controller.inhibited.items()},
             "host": self.relay.host,
             "port": self.relay.port,
             "slave_id": self.relay.slave_id,
@@ -200,6 +230,20 @@ class Service:
             fault = self.controller.garden_fault if index == 0 else "; ".join(self.controller.channel_faults.values())
             checks.append({"label": f"Relay board {index + 1} ({device.host})",
                            "value": fault or "No recorded command fault; not a live connectivity/electrical test"})
+        if self.inverter is not None:
+            inverter = self.inverter.status()
+            reading, gate = inverter["reading"], inverter["gate"]
+            if inverter["error"]:
+                value = f"Unavailable: {inverter['error']}"
+            elif isinstance(reading, dict):
+                value = (f"{reading['state']}; generating {reading['active_power_watts']} W; "
+                         f"today {reading['daily_yield_kwh']} kWh; read {inverter['updated']}")
+            else:
+                value = "No reading yet"
+            if isinstance(gate, dict):
+                value += (f"; solar hold on station {gate['channel'] + 1}: "
+                          + ("undecided" if gate["active"] is None else "ACTIVE" if gate["active"] else "clear"))
+            checks.append({"label": f"Sungrow inverter ({inverter['host']})", "value": value})
         details = self.dispatch({"command": "tapo_details"})
         for row in details["rows"]:
             stamp = row["updated"]
@@ -224,6 +268,15 @@ class Service:
         previous_zones = list(self.controller.zones)
         if command == "status":
             return self.status()
+        if command == "inverter_status":
+            if self.inverter is None:
+                return {"configured": False}
+            result = self.inverter.status()
+            gate = result["gate"]
+            if isinstance(gate, dict):
+                gate["station_name"] = self.controller.zones[gate["channel"]].name
+                gate["holding"] = gate["channel"] in self.controller.inhibited
+            return result
         if command == "system_health":
             return self.system_health()
         if command == "tapo_details":
@@ -512,6 +565,7 @@ def serve(
                 while not stop.is_set():
                     if not service.restore_restart_required:
                         service.tapo_details.sample_due()
+                    service.solar_tick()
                     service.tick()
                     if isinstance(service.relay, TapoRelays) and service.relay.hot_water is not None:
                         service.relay.hot_water.reconcile()

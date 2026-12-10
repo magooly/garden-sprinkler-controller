@@ -211,6 +211,11 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
             or any(value is not None and not isinstance(value, str) for value in next_starts)
         ):
             raise ValueError("Invalid next schedule in service status.")
+        inhibited = data.get("inhibited", {})
+        if not isinstance(inhibited, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str) for key, value in inhibited.items()
+        ):
+            raise ValueError("Invalid hold list in service status.")
         for channel, zone in enumerate(zones[:channel_count]):
             channels.append({
                 "channel": channel,
@@ -237,6 +242,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 "pump_on": pump_on if channel == master_channel else False,
                 "fault": data.get("garden_fault", "") if channel < 8
                 else data.get("channel_faults", {}).get(str(channel), ""),
+                "solar_hold": inhibited.get(str(channel), ""),
                 "next_start": next_starts[channel] if next_starts is not None else None,
             })
         return {
@@ -280,7 +286,7 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send(HTTPStatus.OK, body, content_type)
             return
-        if path not in ("/api/session", "/api/status", "/api/history", "/api/backup", "/api/tapo-details", "/api/tapo-timeline", "/api/system-health"):
+        if path not in ("/api/session", "/api/status", "/api/history", "/api/backup", "/api/tapo-details", "/api/tapo-timeline", "/api/system-health", "/api/inverter"):
             self._error(HTTPStatus.NOT_FOUND, "Not found.")
             return
         session_info = self._session()
@@ -299,6 +305,10 @@ class PhoneRequestHandler(BaseHTTPRequestHandler):
                                          "value": f"Responding; version {self.server.running_version}; "
                                          + ("restart required" if installed != self.server.running_version else "no version restart required")})
                 self._send_json(HTTPStatus.OK, {"health": result})
+                return
+            if path == "/api/inverter":
+                result = exchange(self.server.service_socket, {"command": "inverter_status"})
+                self._send_json(HTTPStatus.OK, {"inverter": result})
                 return
             if path == "/api/tapo-timeline":
                 query = parse_qs(url.query, keep_blank_values=True)

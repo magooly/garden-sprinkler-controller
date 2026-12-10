@@ -34,6 +34,32 @@ def service_status() -> dict[str, object]:
 
 
 class PhoneServerTests(unittest.TestCase):
+    def test_inverter_endpoint_requires_auth_and_forwards_the_service_reply(self):
+        self.assertEqual(self.request("GET", "/api/inverter")[0], 401)
+        cookie, _ = self.login()
+        payload = {"configured": True, "host": "192.168.0.123", "port": 502, "unit_id": 1,
+                   "reading": {"active_power_watts": 2500}, "error": "", "updated": None,
+                   "gate": {"channel": 16, "active": False}}
+        self.mock_exchange.return_value = payload
+        code, result, _ = self.request("GET", "/api/inverter", cookie=cookie)
+        self.assertEqual(code, 200)
+        self.assertEqual(result["inverter"], payload)
+        self.mock_exchange.assert_called_once_with(self.socket_path, {"command": "inverter_status"})
+
+    def test_status_reports_solar_holds_and_rejects_invalid_hold_lists(self):
+        cookie, _ = self.login()
+        data = service_status()
+        data.update({"settings": encode_zones(default_zones(16)), "channel_count": 16,
+                     "inhibited": {"8": "Solar hold: the inverter is not generating."}})
+        self.mock_exchange.return_value = data
+        code, result, _ = self.request("GET", "/api/status", cookie=cookie)
+        self.assertEqual(code, 200)
+        channels = result["status"]["channels"]
+        self.assertEqual(channels[8]["solar_hold"], "Solar hold: the inverter is not generating.")
+        self.assertEqual(channels[9]["solar_hold"], "")
+        self.mock_exchange.return_value = {**data, "inhibited": {"8": 5}}
+        self.assertEqual(self.request("GET", "/api/status", cookie=cookie)[0], 503)
+
     def test_phone_controls_and_status_support_station_24(self):
         cookie, csrf = self.login()
         data = service_status()
