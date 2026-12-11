@@ -1,10 +1,17 @@
 # Garden Sprinkler Controller
 
-Version **1.6.0**
+Version **1.7.0**
 
-Documentation updated **4 December 2026**.
+Documentation updated **11 December 2026**.
 
-Version 1.6.0 adds up to 24 stations with Tapo plugs, random appliance routines
+Version 1.7.0 adds read-only Sungrow inverter monitoring with solar holds that
+keep chosen appliance stations off while the inverter is not generating,
+per-station current limits that stop a Tapo station after sustained
+overcurrent, batched fault email notifications, and a phone-app Settings page.
+Older versions cannot read the new settings formats; see the upgrade and
+backup guidance below.
+
+Version 1.6.0 added up to 24 stations with Tapo plugs, random appliance routines
 and desktop freeze diagnostics and redraw improvements. Older versions cannot
 read the new settings formats; see the upgrade and backup guidance below.
 
