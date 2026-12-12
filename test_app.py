@@ -191,7 +191,7 @@ class RandomFieldsTests(unittest.TestCase):
     def test_desktop_save_preserves_random_settings_and_stop_marker(self):
         root = tk.Tcl()
         routine = RandomRoutine(True, "18:00", "04:00", 3, 15, "2026-10-26")
-        zone = replace(default_zones(16)[8], random_routine=routine)
+        zone = replace(default_zones(16)[8], random_routine=routine, max_current_amps=9.5)
         string = lambda value: tk.StringVar(root, value)
         boolean = lambda value: tk.BooleanVar(root, value)
         fields = ZoneFields(
@@ -201,6 +201,7 @@ class RandomFieldsTests(unittest.TestCase):
             boolean(zone.rain_pause_exempt), boolean(zone.pump_exempt), string(""), string(""),
             boolean(zone.continuous_schedule), boolean(routine.enabled), string(routine.start),
             string(routine.stop), string("3"), string("15"), routine.stopped_window,
+            zone.max_current_amps,
         )
         self.assertEqual(fields.read(), zone)
 

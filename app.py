@@ -168,6 +168,7 @@ class ZoneFields:
     random_minimum: tk.StringVar
     random_maximum: tk.StringVar
     random_stopped_window: str | None
+    max_current_amps: int | float | None
 
     def manual_maximum(self) -> int | None:
         maximum = self.max_manual_minutes.get().strip()
@@ -199,9 +200,11 @@ class ZoneFields:
             self.manual_maximum(),
             int(reminder) if reminder else None,
             self.continuous_schedule.get(),
-            RandomRoutine(self.random_enabled.get(), display_time(self.random_start.get().strip()),
-                          display_time(self.random_stop.get().strip()), int(minimum), int(maximum),
-                          self.random_stopped_window),
+            # The desktop does not edit the current limit; preserve the saved value.
+            max_current_amps=self.max_current_amps,
+            random_routine=RandomRoutine(self.random_enabled.get(), display_time(self.random_start.get().strip()),
+                                         display_time(self.random_stop.get().strip()), int(minimum), int(maximum),
+                                         self.random_stopped_window),
         )
 
 
@@ -293,6 +296,7 @@ class SprinklerApp(ctk.CTk):
                 tk.StringVar(self, str(zone.random_routine.minimum_minutes)),
                 tk.StringVar(self, str(zone.random_routine.maximum_minutes)),
                 zone.random_routine.stopped_window,
+                zone.max_current_amps,
             )
             for zone in zones
         ]
@@ -2790,6 +2794,7 @@ class SprinklerApp(ctk.CTk):
                                 if variable.get() != value:
                                     variable.set(value)
                             fields.random_stopped_window = routine.stopped_window
+                            fields.max_current_amps = zone.max_current_amps
                             if fields.rain_pause_exempt.get() != zone.rain_pause_exempt:
                                 fields.rain_pause_exempt.set(zone.rain_pause_exempt)
                             if fields.pump_exempt.get() != zone.pump_exempt:
